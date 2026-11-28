@@ -1,6 +1,7 @@
 // Genera immagini sintetiche di biglietti (PNG "scansione" e JPEG "foto") con Playwright.
 // Uso: node tests/fixtures/make-cards.mjs  → tests/fixtures/generated/
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
@@ -9,7 +10,7 @@ import { cards, cardHtml, photoHtml } from './cards.mjs';
 const out = join(dirname(fileURLToPath(import.meta.url)), 'generated');
 
 export async function makeCards({ force = false } = {}) {
-  if (!force && existsSync(join(out, 'broken.jpg'))) return out;
+  if (!force && existsSync(join(out, 'broken.jpg')) && existsSync(join(out, 'girasole-front-photo.rgba.gz'))) return out;
   mkdirSync(out, { recursive: true });
   const browser = await chromium.launch();
   const page = await browser.newPage({ deviceScaleFactor: 1 });
@@ -25,7 +26,7 @@ export async function makeCards({ force = false } = {}) {
       // "foto": biglietto su sfondo, leggermente ruotato, JPEG
       const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
       await page.setViewportSize({ width: 3100, height: 3100 });
-      await page.setContent(photoHtml(dataUrl, { vertical: c.vertical, rotate: c.vertical ? 2 : -3 }));
+      await page.setContent(photoHtml(dataUrl, { vertical: c.vertical, rotate: c.vertical ? 2 : -3, textured: c.textured }));
       await page.waitForFunction(() => [...document.images].every((i) => i.complete));
       const jpg = await page.locator('#bg').screenshot({ type: 'jpeg', quality: 85 });
       writeFileSync(join(out, `${c.id}-${sideName}-photo.jpg`), jpg);
@@ -79,6 +80,33 @@ export async function makeCards({ force = false } = {}) {
       );
       writeFileSync(join(out, `${c.id}-front-s${size}.png`), Buffer.from(b64, 'base64'));
     }
+  }
+  // pixel RGBA decodificati dal browser (come nell'app), per la pipeline OCR nei test Node:
+  // intestazione di 8 byte (larghezza, altezza uint32 LE) + RGBA, compressi con gzip
+  for (const f of readdirSync(out).filter((n) => /-photo\.jpg$|^vertical-rotated\.png$/.test(n))) {
+    const mime = f.endsWith('.png') ? 'image/png' : 'image/jpeg';
+    const src = readFileSync(join(out, f)).toString('base64');
+    const { w, h, b64 } = await page.evaluate(
+      async ({ src, mime }) => {
+        const img = new Image();
+        img.src = `data:${mime};base64,${src}`;
+        await img.decode();
+        const cv = document.createElement('canvas');
+        cv.width = img.naturalWidth;
+        cv.height = img.naturalHeight;
+        const ctx = cv.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        const d = ctx.getImageData(0, 0, cv.width, cv.height).data;
+        let bin = '';
+        for (let i = 0; i < d.length; i += 0x8000) bin += String.fromCharCode.apply(null, d.subarray(i, i + 0x8000));
+        return { w: cv.width, h: cv.height, b64: btoa(bin) };
+      },
+      { src, mime },
+    );
+    const head = Buffer.alloc(8);
+    head.writeUInt32LE(w, 0);
+    head.writeUInt32LE(h, 4);
+    writeFileSync(join(out, f.replace(/\.(jpg|png)$/, '.rgba.gz')), gzipSync(Buffer.concat([head, Buffer.from(b64, 'base64')]), { level: 1 }));
   }
   // file non immagine per i test di validazione
   writeFileSync(join(out, 'not-an-image.txt'), 'testo');

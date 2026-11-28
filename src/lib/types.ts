@@ -27,11 +27,28 @@ export interface ExtractedField {
 export type Extracted = Record<FieldKey, ExtractedField>;
 export type ContactData = Record<FieldKey, string>;
 
+export interface BBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface OcrWord {
+  text: string;
+  confidence: number;
+  bbox: BBox;
+}
+
 export interface OcrLine {
   text: string;
   confidence: number;
   /** Altezza della bbox in pixel (segnale debole per l'azienda). */
   height: number;
+  /** Riquadro della riga nell'immagine elaborata (assente nei dati precedenti). */
+  bbox?: BBox;
+  /** Parole della riga con confidenza e riquadro (assenti nei dati precedenti). */
+  words?: OcrWord[];
 }
 
 export interface OcrSideResult {

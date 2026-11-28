@@ -111,12 +111,12 @@ export function Scan({ nav, resume }: { nav: Nav; resume?: ScanRecord }) {
           await putImages(scanId, [await toRecord(scanId, 'front', processed.archive), await toRecord(scanId, 'thumb', processed.thumb)]);
           await updateScan(scanId, { draftStep: 'back' });
         }
-        ocrBlobs.current.front = processed.ocr.blob;
+        ocrBlobs.current.front = processed.ocr;
         setStep('back');
       } else if (scanId) {
         await putImages(scanId, [await toRecord(scanId, 'back', processed.archive)]);
         await updateScan(scanId, { hasBack: true, draftStep: 'process' });
-        ocrBlobs.current.back = processed.ocr.blob;
+        ocrBlobs.current.back = processed.ocr;
         setHasBack(true);
         setStep('process');
       }
@@ -145,15 +145,15 @@ export function Scan({ nav, resume }: { nav: Nav; resume?: ScanRecord }) {
     }
   };
 
-  /** Copia OCR: in memoria, oppure ricavata dalla copia d'archivio dopo un ricaricamento. */
+  /** Immagine per l'OCR: l'originale in memoria, oppure la copia d'archivio dopo un ricaricamento. */
   const ocrBlob = async (id: string, side: Side): Promise<Blob> => {
     const mem = ocrBlobs.current[side];
     if (mem) return mem;
     const img = await getImage(id, side);
     if (!img) throw new OcrError('Immagine non trovata: rifai la foto.', 'recognize', `missing image ${side}`);
-    const p = await processBlob(new Blob([img.data], { type: img.mime }), { ocrOnly: true });
-    ocrBlobs.current[side] = p.ocr.blob;
-    return p.ocr.blob;
+    const blob = new Blob([img.data], { type: img.mime });
+    ocrBlobs.current[side] = blob;
+    return blob;
   };
 
   const runOcr = useCallback(async () => {

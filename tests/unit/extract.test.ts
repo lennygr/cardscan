@@ -170,7 +170,7 @@ info@dolcevita.it`),
     expect(r.firstName.value).toBe('Chiara');
     expect(r.company.value).toBe('Orion S.p.A.');
     expect(r.phone.value).toBe('+39064567890');
-    expect(r.notes.value).toBe('P.IVA 01234567890');
+    expect(r.notes.value).toBe('P.IVA: 01234567890');
     expect(r.mobile.value).toBe('');
   });
 
@@ -180,8 +180,8 @@ info@dolcevita.it`),
     expect(r.phone.value).toBe('');
     expect(r.firstName.value).toBe('Marco');
     expect(r.lastName.value).toBe('Gialli');
-    expect(r.notes.value).toContain('P.IVA 04567890123');
-    expect(r.notes.value).toContain('C.F. GLLMRC80A01H501Z');
+    expect(r.notes.value).toContain('P.IVA: 04567890123');
+    expect(r.notes.value).toContain('C.F.: GLLMRC80A01H501Z');
   });
 
   it('11. numeri aggiuntivi e secondo cellulare in note', () => {

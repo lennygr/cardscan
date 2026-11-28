@@ -39,7 +39,7 @@ Da eseguire sul dispositivo reale (non verificabile in automatico):
 2. Scatta, Galleria, annullamento, Rifai, Salta retro.
 3. Ripresa della bozza se la pagina si ricarica dopo la fotocamera.
 4. OCR su almeno 5 biglietti reali: tempi e accuratezza.
-5. Foglio di condivisione con il .vcf: creazione del contatto con tutti i campi e accenti corretti.
+5. Esportazione: il foglio di condivisione di iOS non mostra Contatti; percorso verificato: **Salva su File** → app File → tocco sul .vcf → Condividi → Contatti → **Crea nuovo contatto**. Nel Dettaglio, la sezione temporanea **Test esportazione** (A iframe, B stessa finestra, C nuova finestra, D URL `data:`) prova l'apertura diretta della vCard servita dal service worker (`vcard/<nome>.vcf?d=…`): da rimuovere dopo il test.
 6. Persistenza dopo la chiusura dell'app e il riavvio dell'iPhone.
 7. Funzionamento in modalità aereo, OCR incluso.
 8. Banner di aggiornamento dopo un nuovo deploy.

@@ -1,5 +1,6 @@
 import { parsePhoneNumberFromString } from 'libphonenumber-js/max';
 import { alnumKey, normalizeText } from './normalize';
+import { cleanOcrLine } from './ocr-clean';
 import { emptyExtracted, type Extracted, type FieldKey, type OcrSideResult } from './types';
 
 /* ------------------------------------------------------------------ */
@@ -146,6 +147,96 @@ const NOTE_RE =
 const NOT_PHONE_LABEL =
   /(p\.?\s?iva|partita\s+iva|c\.?\s?f\.?|cod(?:ice)?\.?\s*fisc(?:ale)?|vat|r\.?e\.?a\.?|cap\.?\s*soc(?:iale)?|c\.?c\.?i\.?a\.?a\.?|ust-?id|iban|siret|reg\.?|n\.?\s*iscr)[\s.:n°]*$/i;
 
+/* Dati fiscali: etichette, comprese le varianti prodotte dall'OCR ("C.F.ePI", "C.F.ePl", "CEePl"). */
+const FISCAL_COMBINED = /(?<![\p{L}])c\.?\s?[fe]\.?\s*(?:e|ed|\/|-|&)?\s*p\.?\s?(?:iva|[il1]\.?(?:\s?va)?)(?![\p{L}])/iu;
+const FISCAL_PIVA = /(?<![\p{L}])(?:p\.?\s?iva|partita\s+iva|p\.\s?i\.|pi(?=[\s.:]*(?:it)?\s*\d{11})|vat(?:\s*(?:no|number|id|reg)\.?)?)(?![\p{L}])/iu;
+const FISCAL_CF = /(?<![\p{L}])(?:c\.\s?f\.?|cf(?=[\s.:]|$)|cod(?:ice)?\.?\s*fisc(?:ale)?\.?)(?![\p{L}])/iu;
+/** Numero fiscale italiano: P.IVA (11 cifre, eventuale prefisso IT) o codice fiscale personale (16 caratteri). */
+const FISCAL_NUMBER = /(?<![A-Z0-9])(IT)?\s?(\d{11}|[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z])(?![A-Z0-9])/i;
+
+/** Controllo di validità della Partita IVA italiana (cifra di controllo, algoritmo di Luhn). */
+export function isValidPartitaIva(s: string): boolean {
+  if (!/^\d{11}$/.test(s) || /^0{11}$/.test(s)) return false;
+  let sum = 0;
+  for (let i = 0; i < 10; i++) {
+    let d = Number(s[i]);
+    if (i % 2 === 1) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+  }
+  return (10 - (sum % 10)) % 10 === Number(s[10]);
+}
+
+type FiscalKind = 'combined' | 'piva' | 'cf';
+const FISCAL_LABEL: Record<FiscalKind, string> = { combined: 'C.F./P.IVA', piva: 'P.IVA', cf: 'C.F.' };
+
+function findFiscalLabel(text: string): { kind: FiscalKind; end: number } | null {
+  for (const [kind, re] of [
+    ['combined', FISCAL_COMBINED],
+    ['piva', FISCAL_PIVA],
+    ['cf', FISCAL_CF],
+  ] as const) {
+    const m = re.exec(text);
+    if (m) return { kind, end: m.index + m[0].length };
+  }
+  return null;
+}
+
+/** Distanza di Levenshtein. */
+export function levenshtein(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length]!;
+}
+
+/**
+ * Una riga OCR (anche di rumore) conferma l'etichetta del dominio se, ridotta alle sole lettere
+ * minuscole, ne è una sottostringa di almeno 5 lettere o ha similarità di Levenshtein ≥ 0,6.
+ */
+export function confirmsDomain(text: string, label: string): boolean {
+  const letters = normalizeText(text).replace(/[^a-z]/g, '');
+  if (letters.length < 3 || !label) return false;
+  if (letters.length >= 5 && label.includes(letters)) return true;
+  return 1 - levenshtein(letters, label) / Math.max(letters.length, label.length) >= 0.6;
+}
+
+/** "di <Nome> <Cognome> & C. sas|snc": coda della ragione sociale. */
+const RAGIONE_SOCIALE = /^[dD]i\s+(\p{Lu}[\p{L}'’]+(?:\s+\p{Lu}[\p{L}'’]+){1,2})\s*&\s*[cC]\.?\s*([sS]\.?\s?[aA]\.?\s?[sS]\.?|[sS]\.?\s?[nN]\.?\s?[cC]\.?)(?![\p{L}])/u;
+
+const STREET_SUFFIX = /^(scala|sc\.|int\.?|interno|piano|p\.|bis|ter)$/i;
+const CIVIC = /^\d+[a-z]?(?:\/[a-z0-9]{1,3})?[,.]?$/i;
+
+/**
+ * Dopo il numero civico (112, 112/a, 45b) tiene solo i suffissi noti (scala, int., piano, bis...)
+ * e scarta il resto (rumore OCR). Un numero seguito da una parola è parte del nome ("Via 4 Novembre 12").
+ */
+export function trimStreet(street: string): string {
+  const toks = street.split(' ');
+  for (let i = 1; i < toks.length; i++) {
+    if (!CIVIC.test(toks[i]!)) continue;
+    const after = toks.slice(i + 1);
+    if (after.some((w) => /^\p{L}{3,}[,.]?$/u.test(w) && !STREET_SUFFIX.test(w))) continue;
+    const kept: string[] = [];
+    for (let j = 0; j < after.length; j++) {
+      if (!STREET_SUFFIX.test(after[j]!)) break;
+      kept.push(after[j]!);
+      const next = after[j + 1];
+      if (next && /^[\p{L}\p{N}]{1,3}$/u.test(next) && !STREET_SUFFIX.test(next)) {
+        kept.push(next);
+        j++;
+      }
+    }
+    return [...toks.slice(0, i + 1), ...kept].join(' ').replace(/[,.]$/, '');
+  }
+  return street;
+}
+
 const STREET_IT =
   /^(via|v\.(?=\s)|viale|v\.le|piazza|piazzale|p\.?\s?za|p\.zza|p\.le|corso|c\.so|largo|vicolo|v\.lo|strada|str\.|località|localita|loc\.|contrada|c\.da|s\.s\.|s\.p\.|ss\s?\d|sp\s?\d|frazione|fraz\.|borgo|lungomare|lungotevere|galleria|traversa|vico|salita|calle|campo|zona industriale|z\.i\.)(?=\s|\.|$)/i;
 
@@ -153,7 +244,7 @@ const STREET_FOREIGN =
   /\b(street|st\.|avenue|ave\.?|road|rd\.|boulevard|blvd\.?|lane|drive|way|square|place|rue|chemin|calle|avenida|plaza|rua|laan)\b|\p{L}(straße|strasse|str\.|weg|platz|allee|gasse|straat)(?![\p{L}])|\b(straße|strasse|weg|platz|allee|gasse)\b/iu;
 
 const LABEL_PREFIX =
-  /^(e-?mail|mail|e|email|web|website|sito|www|url|tel(?:efono)?|t|ph(?:one)?|cell(?:ulare)?|mob(?:ile)?|m|fax|f|uff(?:icio)?|office|centralino|indirizzo|address|sede(?:\s+legale|\s+operativa)?|head\s*office)\s*[.:]?\s*/i;
+  /^(e-?mail|mail|e|email|web|website|sito|www|url|tel(?:efono)?|t|ph(?:one)?|cell(?:ulare)?|mob(?:ile)?|m|fax|f|uff(?:icio)?|office|centralino|indirizzo|address|sede(?:\s+legale|\s+operativa)?|head\s*office|pec(?![a-z]))\s*[.:]?\s*/i;
 
 /* ------------------------------------------------------------------ */
 /* Struttura di lavoro                                                 */
@@ -196,15 +287,28 @@ function hasMeaning(s: string): boolean {
   return (s.match(/[\p{L}\p{N}]/gu) ?? []).length >= 2;
 }
 
-function collectSegments(front: OcrSideResult | null, back: OcrSideResult | null): Seg[] {
+interface NoiseLine {
+  text: string;
+  index: number;
+  used: boolean;
+}
+
+function collectSegments(front: OcrSideResult | null, back: OcrSideResult | null): { segs: Seg[]; noise: NoiseLine[] } {
   const segs: Seg[] = [];
+  const noise: NoiseLine[] = [];
   const seen = new Set<string>();
   let index = 0;
   for (const side of [front, back]) {
     if (!side) continue;
     const lines = side.lines.length > 0 ? side.lines : side.text.split(/\r?\n/).map((text) => ({ text, confidence: side.confidence, height: 0 }));
     for (const line of lines) {
-      const origin = cleanLine(line.text);
+      const clean = cleanOcrLine(line);
+      const origin = cleanLine(clean.text);
+      if (clean.noise) {
+        // rumore: mai nei campi né nelle Note, solo come conferma dell'insegna
+        if (origin) noise.push({ text: origin, index: index++, used: false });
+        continue;
+      }
       if (!hasMeaning(origin)) continue;
       const key = alnumKey(origin);
       if (seen.has(key)) continue; // biglietti bilingue / righe ripetute fronte-retro
@@ -214,7 +318,7 @@ function collectSegments(front: OcrSideResult | null, back: OcrSideResult | null
       index += 1;
     }
   }
-  return segs;
+  return { segs, noise };
 }
 
 /** Testo residuo dopo l'estrazione di un token: torna disponibile se significativo. */
@@ -493,7 +597,20 @@ function findCountry(text: string): { country: string; rest: string } | null {
   return null;
 }
 
+/** Come parseCapCityStrict, ignorando fino a 2 token spuri finali ("27100 Pavia (PV) i"). */
 function parseCapCity(text: string): AddressParts | null {
+  let t = text;
+  for (let k = 0; k <= 2; k++) {
+    const r = parseCapCityStrict(t);
+    if (r) return r;
+    const m = t.match(/^(.*\S)\s+(\S+)$/);
+    if (!m || !/^\d{5}/.test(t) || (m[2]!.replace(/[^\p{L}\p{N}]/gu, '').length > 2 && /\p{L}{3}/u.test(m[2]!))) return null;
+    t = m[1]!;
+  }
+  return null;
+}
+
+function parseCapCityStrict(text: string): AddressParts | null {
   // "20121 Milano (MI)", "I-20121 Milano MI", "20121 - Milano - MI"
   const m = text.match(/^(?:(?:I|IT)\s?-\s?)?(\d{5})\s*[-–]?\s*([\p{L}' .]+?)\s*(?:\(\s*([A-Za-z]{2})\s*\)|[-–]\s*([A-Z]{2})|\s([A-Z]{2}))?\s*$/u);
   if (m) {
@@ -536,19 +653,19 @@ function parseAddressSeg(text: string): AddressParts | null {
     if (cc) {
       if (before) {
         if (STREET_IT.test(before) || (/\d/.test(before) && STREET_FOREIGN.test(before))) {
-          parts.street = before;
+          parts.street = STREET_IT.test(before) ? trimStreet(before) : before;
           if (!STREET_IT.test(before)) cc.uncertain = true;
         } else if (/\d/.test(before)) {
           parts.street = before;
           cc.uncertain = true;
-        } else return null;
+        } else if (before.replace(/[^\p{L}]/gu, '').length > 2) return null; // altrimenti rumore iniziale, ignorato
       }
       return { ...parts, ...cc, uncertain: parts.uncertain || cc.uncertain, country: parts.country };
     }
   }
   if (STREET_IT.test(t)) {
     // "Via Roma, 12" o "Via Roma 12 - 20121 Milano" già gestito sopra
-    return { ...parts, street: cleanLine(t), uncertain: !/\d/.test(t) };
+    return { ...parts, street: trimStreet(cleanLine(t)), uncertain: !/\d/.test(t) };
   }
   if (/^\d+[a-z]?\s+\p{L}/u.test(t) && STREET_FOREIGN.test(t)) return { ...parts, street: t, uncertain: true };
   if (/\p{L}\s+\d+[a-z]?$/u.test(t) && STREET_FOREIGN.test(t)) return { ...parts, street: t, uncertain: true };
@@ -565,7 +682,7 @@ function parseAddressSeg(text: string): AddressParts | null {
 export function extractContact(front: OcrSideResult | null, back: OcrSideResult | null): Extracted {
   const out = emptyExtracted();
   const notes: string[] = [];
-  const segs = collectSegments(front, back);
+  const { segs, noise } = collectSegments(front, back);
 
   const set = (key: FieldKey, value: string, source: string | null, uncertain = false) => {
     out[key] = { value, uncertain, source };
@@ -574,21 +691,74 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     if (hasMeaning(text) && text.length >= 2) segs.push({ ...like, text, used: false });
   };
 
-  /* --- email --- */
+  /* --- dati fiscali: etichetta e numero, anche su due righe --- */
+  for (const seg of segs) {
+    if (seg.used) continue;
+    const label = findFiscalLabel(seg.text);
+    if (!label) continue;
+    const after = seg.text.slice(label.end);
+    const num = FISCAL_NUMBER.exec(after);
+    if (num) {
+      seg.used = true;
+      notes.push(`${FISCAL_LABEL[label.kind]}: ${num[1] ? 'IT' : ''}${num[2]!.toUpperCase()}`);
+      const rest = residual(after.slice(num.index + num[0].length));
+      // eventuale seconda etichetta sulla stessa riga ("P.IVA … C.F. …")
+      if (findFiscalLabel(rest)) addSeg(rest, seg);
+      continue;
+    }
+    // etichetta senza numero: il numero può stare sulla riga successiva
+    const next = segs.find((x) => !x.used && x.index === seg.index + 1);
+    const prefixIT = /(?<![A-Z])IT\s*$/i.test(after.trim()) || /^[\s.:]*IT[\s.:]*$/i.test(after);
+    if (next && /^(?:IT)?[\s.\d]{6,}$/i.test(next.text.trim())) {
+      seg.used = true;
+      next.used = true;
+      const n = FISCAL_NUMBER.exec(next.text.replace(/[\s.]/g, ''));
+      const it = prefixIT || Boolean(n?.[1]);
+      notes.push(`${FISCAL_LABEL[label.kind]}: ${it ? 'IT' : ''}${n ? n[2]! : digitsOf(next.text)}`);
+      continue;
+    }
+    if (/\d{6,}/.test(after.replace(/[\s.]/g, ''))) {
+      // numero non nel formato atteso: riga com'è, nelle Note (mai telefono)
+      seg.used = true;
+      notes.push(seg.text);
+    }
+  }
+  // numero con prefisso IT o 11 cifre con controllo P.IVA valido e senza etichetta telefonica
+  for (const seg of segs) {
+    if (seg.used) continue;
+    const it = /(?<![A-Z0-9])IT\s?(\d{11})(?!\d)/i.exec(seg.text);
+    const plain = /(?<![\d+])(\d{11})(?!\d)/.exec(seg.text);
+    const plainOk = plain && isValidPartitaIva(plain[1]!) && !PHONE_LABEL_RE.test(seg.text.slice(0, plain.index).trim()) && !/^0{2}|^\+/.test(plain[1]!);
+    const m = it ?? (plainOk ? plain : null);
+    if (!m) continue;
+    seg.used = true;
+    notes.push(`P.IVA: ${it ? 'IT' : ''}${m[1]}`);
+    addSeg(residual(seg.text.slice(0, m.index) + ' ' + seg.text.slice(m.index + m[0].length)), seg);
+  }
+
+  /* --- email (le PEC vanno nelle Note, mai come email principale) --- */
   const emails: Array<{ value: string; origin: string }> = [];
+  const pecs: string[] = [];
   for (const seg of [...segs]) {
     if (seg.used) continue;
     const fixed = fixEmailSpacing(seg.text);
     const found = fixed.match(EMAIL_RE);
     if (!found) continue;
     seg.used = true;
-    for (const e of found) emails.push({ value: e.toLowerCase(), origin: seg.origin });
+    const pecLabel = /(?<![\p{L}])pec(?![\p{L}])/iu.test(fixed.replace(EMAIL_RE, ' '));
+    for (const e of found) {
+      const value = e.toLowerCase();
+      const domain = value.split('@')[1] ?? '';
+      if (pecLabel || /(^|\.)pec\.|legalmail/.test(domain)) pecs.push(value);
+      else emails.push({ value, origin: seg.origin });
+    }
     let rest = fixed;
     for (const e of found) rest = rest.replace(e, ' ');
     addSeg(residual(rest), seg);
   }
   if (emails[0]) set('email', emails[0].value, emails[0].origin);
   for (const e of emails.slice(1)) notes.push(`Email: ${e.value}`);
+  for (const p of pecs) notes.push(`PEC: ${p}`);
 
   /* --- sito --- */
   const sites: Array<{ value: string; origin: string }> = [];
@@ -694,14 +864,28 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     if (addressLines >= 3) addressDone = true;
   }
 
+  /* --- ragione sociale "di <Nome> <Cognome> & C. sas" --- */
+  let ragione: { text: string; first: string; last: string; origin: string } | null = null;
+  for (const seg of segs) {
+    if (seg.used) continue;
+    const m = RAGIONE_SOCIALE.exec(seg.text);
+    if (!m) continue;
+    seg.used = true;
+    const words = m[1]!.split(/\s+/);
+    ragione = { text: m[0].trim(), first: titleCase(words[0]!), last: words.slice(1).map(titleCase).join(' '), origin: seg.origin };
+    break;
+  }
+
   /* --- azienda, persona, ruolo --- */
   const emailLocal = out.email.value ? out.email.value.split('@')[0]! : null;
   const domains = new Set<string>();
   for (const v of [out.email.value.split('@')[1] ?? '', out.website.value.replace(/^https?:\/\//i, '').split('/')[0] ?? '']) {
     const d = domainLabel(v);
-    if (d.length >= 3 && !GENERIC_DOMAINS.has(d)) domains.add(d);
+    if (d.length >= 3 && !GENERIC_DOMAINS.has(d) && !/(^|\.)pec\.|legalmail/i.test(v)) domains.add(d);
   }
+  // una riga che inizia con "di " non è mai l'azienda da sola
   const free = () => segs.filter((s) => !s.used);
+  const freeCompany = () => free().filter((s) => !/^di\s/i.test(s.text));
   const matchesDomain = (text: string) => {
     const k = alnumKey(text);
     if (k.length < 3) return false;
@@ -734,16 +918,32 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     const unc = !split.certain || multipleCandidates;
     set('firstName', split.first.map(titleCase).join(' '), person.origin, unc);
     set('lastName', split.last.map(titleCase).join(' '), person.origin, unc);
+  } else if (ragione) {
+    set('firstName', ragione.first, ragione.origin, true);
+    set('lastName', ragione.last, ragione.origin, true);
   }
 
   // azienda
-  const legal = free().filter((s) => LEGAL_FORM.test(s.text));
+  const legal = freeCompany().filter((s) => LEGAL_FORM.test(s.text));
   let company: Seg | null = legal.find((s) => matchesDomain(s.text)) ?? legal[0] ?? null;
   let companyUncertain = false;
-  if (!company) company = free().find((s) => matchesDomain(s.text) && !/\d/.test(s.text) && !ROLE_RE.test(s.text)) ?? null;
+  let companyFromDomain = '';
+  if (!company) company = freeCompany().find((s) => matchesDomain(s.text) && !/\d/.test(s.text) && !ROLE_RE.test(s.text)) ?? null;
   if (!company) {
+    // insegna da logo: dominio confermato da frammenti OCR (anche righe di rumore), mai dal solo dominio
+    for (const d of domains) {
+      const segHits = freeCompany().filter((s) => !/\d|@/.test(s.text) && confirmsDomain(s.text, d));
+      const noiseHits = noise.filter((n) => confirmsDomain(n.text, d));
+      if (segHits.length + noiseHits.length === 0) continue;
+      for (const h of segHits) h.used = true; // le righe di conferma non vanno nelle Note
+      companyFromDomain = d.charAt(0).toUpperCase() + d.slice(1);
+      set('company', companyFromDomain, (segHits[0] ?? noiseHits[0])!.text, true);
+      break;
+    }
+  }
+  if (!company && !companyFromDomain) {
     // segnale debole: testo nettamente più alto della mediana
-    const cands = free().filter((s) => s.height > 0 && !/\d|@/.test(s.text) && !ROLE_RE.test(s.text) && s.text.length >= 3);
+    const cands = freeCompany().filter((s) => s.height > 0 && !/\d|@/.test(s.text) && !ROLE_RE.test(s.text) && s.text.length >= 3);
     const heights = segs.filter((s) => s.height > 0).map((s) => s.height).sort((a, b) => a - b);
     const median = heights[Math.floor(heights.length / 2)] ?? 0;
     const best = cands.sort((a, b) => b.height - a.height)[0];
@@ -766,6 +966,8 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     role.used = true;
     set('title', role.text, role.origin);
   }
+
+  if (ragione) notes.unshift(`Ragione sociale: ${out.company.value ? `${out.company.value} ` : ''}${ragione.text}`);
 
   /* --- note: righe significative non classificate --- */
   for (const s of segs) {

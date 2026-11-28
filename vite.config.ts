@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
+import { vcardRouteHandler, vcardRouteMatch } from './src/lib/vcard-route';
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string };
 const BASE = '/cardscan/';
@@ -57,6 +58,10 @@ export default defineConfig({
         // Il valore predefinito (2 MB) escluderebbe in silenzio i file OCR
         maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
         navigateFallback: 'index.html',
+        // la route vCard non deve finire nel fallback di navigazione
+        navigateFallbackDenylist: [/\/vcard\//],
+        // risposta generata nel service worker dal parametro d (nessuna rete, nessun IndexedDB)
+        runtimeCaching: [{ urlPattern: vcardRouteMatch, handler: vcardRouteHandler }],
         cleanupOutdatedCaches: true,
         clientsClaim: false,
         skipWaiting: false,

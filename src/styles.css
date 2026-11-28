@@ -906,3 +906,18 @@ textarea {
     transition-duration: 0.001ms !important;
   }
 }
+
+.review-tip {
+  margin: -4px 8px 12px;
+}
+
+/* TEMPORANEO: sezione "Test esportazione" nel Dettaglio, da rimuovere dopo il test su iPhone */
+.diag {
+  margin-top: 24px;
+  display: grid;
+  gap: 8px;
+}
+.diag h2 {
+  font-size: 15px;
+  font-weight: 600;
+}

@@ -6,11 +6,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createWorker, OEM, type Worker } from 'tesseract.js';
 import { extractContact } from '../../src/lib/extract';
 import { LOW_CONFIDENCE, OCR_LANGS, OCR_PARAMS, resultScore, toSideResult } from '../../src/lib/ocr-config';
+import { recognizeSource } from '../../src/lib/ocr-pipeline';
 import type { OcrSideResult } from '../../src/lib/types';
 // @ts-expect-error modulo JS dei fixture
 import { cards } from '../fixtures/cards.mjs';
 // @ts-expect-error modulo JS dei fixture
 import { makeCards } from '../fixtures/make-cards.mjs';
+import { loadRgba, nodeRecognizer, nodeSource } from './node-source';
 
 const root = resolve(__dirname, '../..');
 const langPath = join(root, 'public/tesseract/lang');
@@ -23,6 +25,15 @@ async function ocr(file: string, psm = OCR_PARAMS.tessedit_pageseg_mode, rotate 
   return toSideResult(data as never);
 }
 
+/** Pipeline dell'app (ritaglio sul testo + varianti L/M) sui pixel decodificati dal browser. */
+async function pipeline(file: string) {
+  await worker.setParameters(OCR_PARAMS as never);
+  const t0 = Date.now();
+  const { result, info } = await recognizeSource(nodeSource(loadRgba(join(dir, file))), nodeRecognizer(worker));
+  return { result, info, ms: Date.now() - t0 };
+}
+
+/** Pipeline precedente: copia in grigi a 2000 px dell'intera foto (+ rotazioni se confidenza bassa). */
 async function ocrWithRotation(file: string): Promise<OcrSideResult> {
   let best = await ocr(file);
   if (best.confidence >= LOW_CONFIDENCE) return best;
@@ -43,13 +54,17 @@ afterAll(async () => {
   await worker?.terminate();
 });
 
-type Card = { id: string; back?: string; vertical?: boolean; expected: Record<string, string> };
+type Card = { id: string; back?: string; vertical?: boolean; textured?: boolean; expected: Record<string, string> };
+const okCount = (r: ReturnType<typeof extractContact>, exp: Record<string, string>) =>
+  Object.entries(exp).filter(([k, v]) => (r as Record<string, { value: string }>)[k]!.value === v).length;
 
 describe('OCR locale su biglietti sintetici', () => {
   for (const c of cards as Card[]) {
-    it(`${c.id}: estrazione dei campi principali (foto simulata)`, async () => {
-      const front = await ocrWithRotation(`${c.id}-front-photo.jpg`);
-      const back = c.back ? await ocrWithRotation(`${c.id}-back-photo.jpg`) : null;
+    it(`${c.id}: estrazione dei campi principali (foto simulata, pipeline dell'app)`, async () => {
+      const f = await pipeline(`${c.id}-front-photo.rgba.gz`);
+      const front = f.result;
+      expect(f.info.calls).toBeLessThanOrEqual(3 + (f.info.rotation || f.info.calls > 3 ? 2 : 0));
+      const back = c.back ? (await pipeline(`${c.id}-back-photo.rgba.gz`)).result : null;
       const r = extractContact(front, back);
       const got = Object.fromEntries(Object.keys(c.expected).map((k) => [k, (r as Record<string, { value: string }>)[k]!.value]));
       console.log(`[ocr] ${c.id}: confidenza ${front.confidence}`, JSON.stringify(got));
@@ -59,19 +74,45 @@ describe('OCR locale su biglietti sintetici', () => {
 
   it('biglietto verticale ruotato: la rotazione automatica recupera il testo', async () => {
     const plain = await ocr('vertical-rotated.png');
-    const best = await ocrWithRotation('vertical-rotated.png');
-    console.log(`[ocr] verticale ruotato: senza rotazione ${plain.confidence}, migliore ${best.confidence}`);
+    const { result: best, info } = await pipeline('vertical-rotated.rgba.gz');
+    console.log(`[ocr] verticale ruotato: senza rotazione ${plain.confidence}, pipeline ${best.confidence} (rotazione ${info.rotation}°, ${info.calls} chiamate)`);
+    expect(info.rotation).not.toBe(0);
+    expect(info.calls).toBe(5); // 3 + 2 rotazioni
     expect(best.confidence).toBeGreaterThan(plain.confidence);
     const r = extractContact(best, null);
     expect(r.email.value).toBe('chiara.russo@orion.it');
   }, 120_000);
+
+  it('confronto pipeline precedente / nuova (report: campi corretti e tempo per facciata)', async () => {
+    const rows: string[] = ['biglietto | prima: campi, ms | dopo: campi, ms, chiamate'];
+    let before = 0;
+    let after = 0;
+    let tot = 0;
+    for (const c of cards as Card[]) {
+      const t0 = Date.now();
+      const old = await ocrWithRotation(`${c.id}-front-s2000.png`);
+      const msOld = Date.now() - t0;
+      const okOld = okCount(extractContact(old, null), c.expected);
+      const n = await pipeline(`${c.id}-front-photo.rgba.gz`);
+      const okNew = okCount(extractContact(n.result, null), c.expected);
+      const k = Object.keys(c.expected).length;
+      tot += k;
+      before += okOld;
+      after += okNew;
+      rows.push(`${c.id} | ${okOld}/${k}, ${msOld} ms | ${okNew}/${k}, ${n.ms} ms, ${n.info.calls}`);
+    }
+    rows.push(`totale | ${before}/${tot} | ${after}/${tot}`);
+    console.log(['[ocr] pipeline prima/dopo (solo fronte; stessa estrazione)', ...rows].join('\n'));
+    expect(after).toBeGreaterThanOrEqual(before);
+  }, 600_000);
 
   it('confronto PSM 3 vs PSM 11 (report)', async () => {
     const rows: string[] = [];
     let ok3 = 0;
     let ok11 = 0;
     for (const c of cards as Card[]) {
-      if (c.vertical) continue;
+      // i biglietti su sfondo testurizzato non entrano: con PSM 11 l'intera foto a 3000 px richiede minuti
+      if (c.vertical || c.textured) continue;
       for (const psm of ['3', '11']) {
         const t0 = Date.now();
         const res = await ocr(`${c.id}-front-photo.jpg`, psm);
@@ -85,26 +126,4 @@ describe('OCR locale su biglietti sintetici', () => {
     console.log(['[ocr] confronto PSM', ...rows, `totale PSM 3: ${ok3}, PSM 11: ${ok11}`].join('\n'));
     expect(ok3).toBeGreaterThanOrEqual(ok11);
   }, 300_000);
-
-  it('calibrazione del lato lungo OCR (1600 / 2000 / 2400 px, report)', async () => {
-    const rows: string[] = [];
-    const score: Record<number, number> = {};
-    for (const size of [1600, 2000, 2400]) {
-      let ok = 0;
-      let tot = 0;
-      const t0 = Date.now();
-      for (const c of cards as Card[]) {
-        const res = await ocrWithRotation(`${c.id}-front-s${size}.png`);
-        const r = extractContact(res, null);
-        for (const [k, v] of Object.entries(c.expected)) {
-          tot += 1;
-          if ((r as Record<string, { value: string }>)[k]!.value === v) ok += 1;
-        }
-      }
-      score[size] = ok;
-      rows.push(`${size} px: campi corretti ${ok}/${tot}, ${Date.now() - t0} ms totali`);
-    }
-    console.log(['[ocr] calibrazione lato lungo', ...rows].join('\n'));
-    expect(score[2000]).toBeGreaterThanOrEqual(score[1600]!);
-  }, 600_000);
 });

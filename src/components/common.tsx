@@ -50,6 +50,17 @@ export function Sheet({ title, message, children, onClose }: { title: string; me
   );
 }
 
+/** Foglio mostrato dopo una condivisione riuscita della vCard. */
+export function ExportStepsSheet({ title, steps, onClose }: { title: string; steps: string; onClose: () => void }) {
+  return (
+    <Sheet title={title} message={steps} onClose={onClose}>
+      <button type="button" className="btn btn-primary btn-block" onClick={onClose}>
+        OK
+      </button>
+    </Sheet>
+  );
+}
+
 export type Tab = 'home' | 'archive';
 
 export function TabBar({ active, onSelect }: { active: Tab | null; onSelect: (t: Tab) => void }) {
