@@ -1,0 +1,780 @@
+import { parsePhoneNumberFromString } from 'libphonenumber-js/max';
+import { alnumKey, normalizeText } from './normalize';
+import { emptyExtracted, type Extracted, type FieldKey, type OcrSideResult } from './types';
+
+/* ------------------------------------------------------------------ */
+/* Dati di riferimento                                                 */
+/* ------------------------------------------------------------------ */
+
+const PROVINCES = new Set(
+  (
+    'AG AL AN AO AP AQ AR AT AV BA BG BI BL BN BO BR BS BT BZ CA CB CE CH CL CN CO CR CS CT CZ EN FC FE FG FI FM FR GE GO GR IM IS KR LC LE LI LO LT LU MB MC ME MI MN MO MS MT NA NO NU OR PA PC PD PE PG PI PN PO PR PT PU PV PZ RA RC RE RG RI RM RN RO SA SI SO SP SR SS SU SV TA TE TN TO TP TR TS TV UD VA VB VC VE VI VR VT VV'
+  ).split(' '),
+);
+
+const COUNTRIES: Record<string, string> = {
+  italia: 'Italia',
+  italy: 'Italy',
+  germany: 'Germany',
+  germania: 'Germania',
+  deutschland: 'Deutschland',
+  france: 'France',
+  francia: 'Francia',
+  spain: 'Spain',
+  spagna: 'Spagna',
+  espana: 'España',
+  switzerland: 'Switzerland',
+  svizzera: 'Svizzera',
+  schweiz: 'Schweiz',
+  suisse: 'Suisse',
+  austria: 'Austria',
+  osterreich: 'Österreich',
+  'united kingdom': 'United Kingdom',
+  uk: 'UK',
+  'regno unito': 'Regno Unito',
+  england: 'England',
+  usa: 'USA',
+  'united states': 'United States',
+  'stati uniti': 'Stati Uniti',
+  netherlands: 'Netherlands',
+  'paesi bassi': 'Paesi Bassi',
+  olanda: 'Olanda',
+  belgium: 'Belgium',
+  belgio: 'Belgio',
+  portugal: 'Portugal',
+  portogallo: 'Portogallo',
+  'san marino': 'San Marino',
+  slovenia: 'Slovenia',
+  croatia: 'Croatia',
+  croazia: 'Croazia',
+  poland: 'Poland',
+  polonia: 'Polonia',
+  ireland: 'Ireland',
+  irlanda: 'Irlanda',
+  greece: 'Greece',
+  grecia: 'Grecia',
+};
+
+const TLDS = new Set(
+  (
+    'it com net org eu info biz io co me tv de fr es ch at uk be nl pt pl ie gr se no dk fi cz sk hu ro si hr sm va lu li us ca au nz jp cn in br mx ar ru tr il za ae shop store online site tech app dev cloud studio design agency email digital srl group'
+  ).split(' '),
+);
+
+const PARTICLES = new Set(['de', 'di', 'da', 'del', 'della', 'dello', 'dei', 'degli', 'delle', 'dal', 'dalla', 'lo', 'la', 'van', 'von', 'der', 'den', 'du', 'le', "d'", 'mc', 'mac']);
+
+const LEGAL_FORM =
+  /(?:^|[\s,(])(s\.\s?r\.\s?l\.(?:\s?s\.?)?|srls?\b|s\.\s?p\.\s?a\.?|spa\b|s\.\s?n\.\s?c\.?|snc\b|s\.\s?a\.\s?s\.?|sas\b|soc\.?\s*coop\.?(?:\s*a\s*r\.?\s*l\.?)?|societ[aà] cooperativa|ltd\.?|limited\b|gmbh\b|inc\.?(?=$|[\s,.])|llc\b|s\.a\.(?=$|[\s,])|s\.l\.(?=$|[\s,])|b\.v\.?(?=$|[\s,])|bv\b|ag\b|sagl\b|plc\b|onlus\b)/i;
+
+const ROLE_WORDS = [
+  'titolare',
+  'amministratore',
+  'amministratore delegato',
+  'ceo',
+  'cto',
+  'cfo',
+  'coo',
+  'direttore',
+  'direttrice',
+  'director',
+  'responsabile',
+  'manager',
+  'area manager',
+  'sales',
+  'commerciale',
+  'agente',
+  'buyer',
+  'account',
+  'marketing',
+  'founder',
+  'co-founder',
+  'cofounder',
+  'fondatore',
+  'fondatrice',
+  'owner',
+  'ufficio acquisti',
+  'acquisti',
+  'presidente',
+  'president',
+  'vice president',
+  'consulente',
+  'consultant',
+  'ingegnere',
+  'engineer',
+  'architetto',
+  'architect',
+  'avvocato',
+  'geometra',
+  'dottore',
+  'socio',
+  'partner',
+  'head of',
+  'specialist',
+  'tecnico',
+  'segreteria',
+  'assistente',
+  'assistant',
+  'project',
+  'developer',
+  'designer',
+  'export',
+  'product',
+  'officer',
+  'executive',
+  'coordinatore',
+  'coordinatrice',
+  'supervisor',
+  'rappresentante',
+  'chef',
+  'geschäftsführer',
+  'geschaftsfuhrer',
+  'leiter',
+  'directeur',
+  'gerente',
+  'business developer',
+  'key account',
+];
+const ROLE_RE = new RegExp(
+  `(?:^|[^\\p{L}])(${ROLE_WORDS.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?=$|[^\\p{L}])`,
+  'iu',
+);
+
+/** Righe da mandare direttamente nelle note (dati fiscali, social). */
+const NOTE_RE =
+  /\b(p\.?\s?iva|partita\s+iva|c\.?\s?f\.?(?=\s|:|$)|cod(?:ice)?\.?\s*fisc(?:ale)?|vat(?:\s*(?:no|number|id))?|r\.?e\.?a\.?(?=\s|:|$)|cap\.?\s*soc(?:iale)?|c\.?c\.?i\.?a\.?a\.?|ust-?id|siret|linkedin|instagram|facebook|twitter|tiktok|youtube|skype|whatsapp|pec)\b/i;
+
+const NOT_PHONE_LABEL =
+  /(p\.?\s?iva|partita\s+iva|c\.?\s?f\.?|cod(?:ice)?\.?\s*fisc(?:ale)?|vat|r\.?e\.?a\.?|cap\.?\s*soc(?:iale)?|c\.?c\.?i\.?a\.?a\.?|ust-?id|iban|siret|reg\.?|n\.?\s*iscr)[\s.:n°]*$/i;
+
+const STREET_IT =
+  /^(via|v\.(?=\s)|viale|v\.le|piazza|piazzale|p\.?\s?za|p\.zza|p\.le|corso|c\.so|largo|vicolo|v\.lo|strada|str\.|località|localita|loc\.|contrada|c\.da|s\.s\.|s\.p\.|ss\s?\d|sp\s?\d|frazione|fraz\.|borgo|lungomare|lungotevere|galleria|traversa|vico|salita|calle|campo|zona industriale|z\.i\.)(?=\s|\.|$)/i;
+
+const STREET_FOREIGN =
+  /\b(street|st\.|avenue|ave\.?|road|rd\.|boulevard|blvd\.?|lane|drive|way|square|place|rue|chemin|calle|avenida|plaza|rua|laan)\b|\p{L}(straße|strasse|str\.|weg|platz|allee|gasse|straat)(?![\p{L}])|\b(straße|strasse|weg|platz|allee|gasse)\b/iu;
+
+const LABEL_PREFIX =
+  /^(e-?mail|mail|e|email|web|website|sito|www|url|tel(?:efono)?|t|ph(?:one)?|cell(?:ulare)?|mob(?:ile)?|m|fax|f|uff(?:icio)?|office|centralino|indirizzo|address|sede(?:\s+legale|\s+operativa)?|head\s*office)\s*[.:]?\s*/i;
+
+/* ------------------------------------------------------------------ */
+/* Struttura di lavoro                                                 */
+/* ------------------------------------------------------------------ */
+
+interface Seg {
+  text: string;
+  /** Riga OCR originale (per "riga di origine"). */
+  origin: string;
+  index: number;
+  height: number;
+  used: boolean;
+}
+
+interface PhoneHit {
+  raw: string;
+  label: 'mobile' | 'phone' | 'fax' | null;
+  origin: string;
+  index: number;
+}
+
+const EMAIL_RE = /[A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9])?@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?![A-Za-z0-9-])/g;
+const URL_RE = /(?:https?:\/\/)?(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.([a-z]{2,12})(?:\/[^\s,;]*)?/gi;
+const PHONE_RE = /(?:\+|00)?\(?\d[\d\s./()-]{4,}\d/g;
+const PHONE_LABEL_RE =
+  /(cell(?:ulare)?|mob(?:ile)?|m|tel(?:efono)?(?:\s*\/\s*fax)?|t|ph(?:one)?|uff(?:icio)?|office|centralino|fax|f)\s*[.:]?\s*(?:\(\+?\d+\)\s*)?$/i;
+
+function cleanLine(s: string): string {
+  return s
+    .replace(/[​ ]/g, ' ')
+    .replace(/[“”«»]/g, '"')
+    .replace(/[‘’`´]/g, "'")
+    .replace(/^[\s|•·*>\-–—_~=]+/, '')
+    .replace(/[\s|•·*<\-–—_~=]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function hasMeaning(s: string): boolean {
+  return (s.match(/[\p{L}\p{N}]/gu) ?? []).length >= 2;
+}
+
+function collectSegments(front: OcrSideResult | null, back: OcrSideResult | null): Seg[] {
+  const segs: Seg[] = [];
+  const seen = new Set<string>();
+  let index = 0;
+  for (const side of [front, back]) {
+    if (!side) continue;
+    const lines = side.lines.length > 0 ? side.lines : side.text.split(/\r?\n/).map((text) => ({ text, confidence: side.confidence, height: 0 }));
+    for (const line of lines) {
+      const origin = cleanLine(line.text);
+      if (!hasMeaning(origin)) continue;
+      const key = alnumKey(origin);
+      if (seen.has(key)) continue; // biglietti bilingue / righe ripetute fronte-retro
+      seen.add(key);
+      const parts = origin.split(/\s+[|•·]\s+|\s{3,}/).map(cleanLine).filter(hasMeaning);
+      for (const text of parts) segs.push({ text, origin, index, height: line.height, used: false });
+      index += 1;
+    }
+  }
+  return segs;
+}
+
+/** Testo residuo dopo l'estrazione di un token: torna disponibile se significativo. */
+function residual(text: string): string {
+  let r = text;
+  for (let i = 0; i < 3; i++) r = r.replace(LABEL_PREFIX, '');
+  r = r.replace(/\s*[-–,;:|/]\s*$/, '').replace(/^\s*[-–,;:|/]\s*/, '');
+  return cleanLine(r);
+}
+
+/* ------------------------------------------------------------------ */
+/* Email e sito                                                        */
+/* ------------------------------------------------------------------ */
+
+const EMAIL_LABEL_WORDS = new Set(['e', 'email', 'mail', 'm', 'posta']);
+
+/** Corregge solo gli spazi attorno a "@" e "." nella zona dell'indirizzo email. */
+export function fixEmailSpacing(s: string): string {
+  if (!s.includes('@')) return s;
+  let out = s.replace(/\s*@\s*/g, '@');
+  // dominio: "acme . it" -> "acme.it"
+  out = out.replace(/@([A-Za-z0-9-]+(?:\s*\.\s*[A-Za-z0-9-]+)+)/g, (_m, dom: string) => '@' + dom.replace(/\s*\.\s*/g, '.'));
+  // parte locale: "mario . rossi@" -> "mario.rossi@" (non unisce etichette come "E. info@")
+  out = out.replace(/([A-Za-z0-9_+-]+)\s*\.\s+([A-Za-z0-9._+-]+@)|([A-Za-z0-9_+-]+)\s+\.\s*([A-Za-z0-9._+-]+@)/g, (m, a1, b1, a2, b2) => {
+    const a = (a1 ?? a2) as string;
+    const b = (b1 ?? b2) as string;
+    if (EMAIL_LABEL_WORDS.has(a.toLowerCase())) return m;
+    return `${a}.${b}`;
+  });
+  return out;
+}
+
+function domainLabel(host: string): string {
+  const parts = host.toLowerCase().replace(/^www\./, '').split('.');
+  parts.pop(); // TLD
+  if (parts.length > 1 && ['co', 'com'].includes(parts[parts.length - 1] ?? '')) parts.pop();
+  return (parts.pop() ?? '').replace(/[^a-z0-9]/g, '');
+}
+
+const GENERIC_DOMAINS = new Set(['gmail', 'yahoo', 'hotmail', 'outlook', 'libero', 'virgilio', 'alice', 'tiscali', 'icloud', 'me', 'live', 'fastwebnet', 'tin', 'email', 'pec', 'legalmail', 'aruba', 'gmx', 'web', 'protonmail']);
+
+/* ------------------------------------------------------------------ */
+/* Nomi                                                                */
+/* ------------------------------------------------------------------ */
+
+function titleCase(word: string): string {
+  if (word.length <= 1) return word.toUpperCase();
+  // conserva maiuscole interne (McDonald, D'Amico), converte solo le parole tutte maiuscole
+  if (word === word.toUpperCase()) {
+    return word
+      .toLowerCase()
+      .replace(/(^|['\-])(\p{L})/gu, (_m, p: string, c: string) => p + c.toUpperCase());
+  }
+  return word;
+}
+
+const NAME_WORD = /^(?:\p{Lu}[\p{L}'’-]*\.?|\p{Lu}\.|d'\p{Lu}[\p{L}]*|(?:de|di|da|del|della|dello|dei|degli|lo|la|van|von|der|den|du|le)|\p{Lu}[\p{L}]*'\p{Lu}[\p{L}]*)$/u;
+
+function isPersonShaped(text: string): boolean {
+  if (/\d|@|\//.test(text)) return false;
+  if (LEGAL_FORM.test(text) || ROLE_RE.test(text) || NOTE_RE.test(text)) return false;
+  if (STREET_IT.test(text)) return false;
+  const words = stripHonorifics(text).split(' ').filter(Boolean);
+  if (words.length < 2 || words.length > 4) return false;
+  if (!words.every((w) => NAME_WORD.test(w))) return false;
+  if (PARTICLES.has(words[0]!.toLowerCase())) return false;
+  const lettersOnly = words.filter((w) => w.replace(/[.'’-]/g, '').length > 1);
+  if (lettersOnly.length < 2) return false;
+  if (normalizeText(text) in COUNTRIES) return false;
+  return true;
+}
+
+interface NameSplit {
+  first: string[];
+  last: string[];
+  certain: boolean;
+  emailMatch: boolean;
+}
+
+function emailTokens(local: string): string[] {
+  return local
+    .toLowerCase()
+    .split(/[._-]+/)
+    .map((t) => t.replace(/[^a-z]/g, ''))
+    .filter(Boolean);
+}
+
+/** Verifica se le parole (prima/seconda parte) corrispondono ai token dell'email. */
+function matchEmail(first: string[], last: string[], tokens: string[]): boolean {
+  if (tokens.length < 2 && tokens.length !== 1) return false;
+  for (const f of keyVariants(first.join(''))) {
+    for (const l of keyVariants(last.join(''))) {
+      if (matchEmailKeys(f, l, tokens)) return true;
+    }
+  }
+  return false;
+}
+
+/** Varianti della chiave con traslitterazione tedesca (ü → ue) per il confronto con l'email. */
+function keyVariants(s: string): string[] {
+  const a = alnumKey(s);
+  const b = alnumKey(s.replace(/ä/gi, 'ae').replace(/ö/gi, 'oe').replace(/ü/gi, 'ue').replace(/ß/g, 'ss'));
+  return a === b ? [a] : [a, b];
+}
+
+function matchEmailKeys(f: string, l: string, tokens: string[]): boolean {
+  if (!f || !l) return false;
+  if (tokens.length === 1) {
+    const t = tokens[0]!;
+    return t === f + l || t === l + f || t === f[0] + l || t === l + f[0];
+  }
+  const [a, b] = [tokens[0]!, tokens[tokens.length - 1]!];
+  const eq = (tok: string, part: string) => tok === part || (tok.length === 1 && tok === part[0]);
+  return (eq(a, f) && eq(b, l) && !(a.length === 1 && b.length === 1)) || (eq(a, l) && eq(b, f) && !(a.length === 1 && b.length === 1));
+}
+
+function emailScore(text: string, tokens: string[]): number {
+  if (tokens.length === 0) return 0;
+  const words = text.split(' ').flatMap((w) => keyVariants(w)).filter(Boolean);
+  let score = 0;
+  for (const t of tokens) {
+    if (t.length > 1 && words.includes(t)) score += 1;
+  }
+  const joined = words.join('');
+  if (tokens.length === 1 && tokens[0]!.length > 3 && joined.includes(tokens[0]!.slice(1))) score += 1;
+  return score;
+}
+
+const HONORIFIC = /^(dr|dott|dott\.ssa|dottssa|ing|avv|arch|geom|prof|prof\.ssa|rag|sig|sig\.ra|sig\.na|mr|mrs|ms|mme|herr|frau)\.?$/i;
+
+/** Rimuove titoli di cortesia/professionali in testa ("Dr.", "Ing.", "Dott.ssa"). */
+export function stripHonorifics(text: string): string {
+  const words = text.split(' ').filter(Boolean);
+  while (words.length > 2 && HONORIFIC.test(words[0]!)) words.shift();
+  return words.join(' ');
+}
+
+export function splitName(text: string, emailLocal: string | null): NameSplit {
+  const words = stripHonorifics(text).split(' ').filter(Boolean);
+  const tokens = emailLocal ? emailTokens(emailLocal) : [];
+  // 1) disambiguazione con l'email
+  if (tokens.length > 0) {
+    for (let k = 1; k < words.length; k++) {
+      const a = words.slice(0, k);
+      const b = words.slice(k);
+      if (matchEmail(a, b, tokens)) {
+        // l'ordine dell'email (nome.cognome / iniziale.cognome / cognome.iniziale) decide
+        const tA = tokens[0]!;
+        const tB = tokens[tokens.length - 1]!;
+        const aKey = keyVariants(a.join('')).find((k) => tokens.some((t) => t === k || t.includes(k) || t === k[0])) ?? alnumKey(a.join(''));
+        const bKey = keyVariants(b.join('')).find((k) => tokens.some((t) => t === k || t.includes(k) || t === k[0])) ?? alnumKey(b.join(''));
+        const firstIsA =
+          tokens.length === 1
+            ? tokens[0] === aKey + bKey || tokens[0] === aKey[0] + bKey
+            : tA.length === 1
+              ? tA === aKey[0] && tB === bKey
+              : tB.length === 1
+                ? tB === aKey[0]
+                : tA === aKey;
+        return firstIsA ? { first: a, last: b, certain: true, emailMatch: true } : { first: b, last: a, certain: true, emailMatch: true };
+      }
+    }
+  }
+  // 2) convenzione "ROSSI Mario": la parola tutta maiuscola è il cognome
+  const isUpper = (w: string) => w.replace(/[^\p{L}]/gu, '').length > 1 && w === w.toUpperCase();
+  const upper = words.map(isUpper);
+  if (upper.some(Boolean) && !upper.every(Boolean)) {
+    return {
+      first: words.filter((_, i) => !upper[i]),
+      last: words.filter((_, i) => upper[i]),
+      certain: true,
+      emailMatch: false,
+    };
+  }
+  // 3) particelle: il cognome inizia dalla prima particella (non in prima posizione)
+  const pIdx = words.findIndex((w, i) => i > 0 && i < words.length - 1 && PARTICLES.has(w.toLowerCase().replace(/’/g, "'")));
+  if (pIdx > 0) return { first: words.slice(0, pIdx), last: words.slice(pIdx), certain: true, emailMatch: false };
+  const dIdx = words.findIndex((w, i) => i > 0 && /^d['’]/i.test(w));
+  if (dIdx > 0) return { first: words.slice(0, dIdx), last: words.slice(dIdx), certain: true, emailMatch: false };
+  // 4) prima parola = nome, resto = cognome (incerto)
+  return { first: words.slice(0, 1), last: words.slice(1), certain: false, emailMatch: false };
+}
+
+/* ------------------------------------------------------------------ */
+/* Telefoni                                                            */
+/* ------------------------------------------------------------------ */
+
+function labelKind(label: string): PhoneHit['label'] {
+  const l = label.toLowerCase().replace(/[.:\s]/g, '');
+  if (/^(cell|cellulare|mob|mobile|m)/.test(l)) return 'mobile';
+  if (/^(fax|f)$/.test(l)) return 'fax';
+  if (/^(tel|telefono|t|ph|phone|uff|ufficio|office|centralino)/.test(l)) return 'phone';
+  return null;
+}
+
+function digitsOf(s: string): string {
+  return s.replace(/\D/g, '');
+}
+
+function findPhones(seg: Seg): { hits: PhoneHit[]; rest: string } | null {
+  const hits: PhoneHit[] = [];
+  let rest = seg.text;
+  let lastEnd = 0;
+  const text = seg.text;
+  PHONE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  const removals: Array<[number, number]> = [];
+  while ((m = PHONE_RE.exec(text))) {
+    const raw = m[0].trim();
+    const digits = digitsOf(raw);
+    if (digits.length < 6 || digits.length > 16) continue;
+    const before = text.slice(lastEnd, m.index);
+    if (NOT_PHONE_LABEL.test(text.slice(0, m.index))) continue;
+    // CAP + città (es. "20121 Milano") non è un telefono
+    if (/^\d{5}$/.test(raw)) continue;
+    const lm = before.match(PHONE_LABEL_RE);
+    // etichetta di un solo carattere ("M", "T", "F") solo se isolata
+    let label: PhoneHit['label'] = null;
+    let labelStart = m.index;
+    if (lm) {
+      const prevChar = before[before.length - lm[0].length - 1];
+      if (lm[1]!.length > 1 || prevChar === undefined || /[\s,;|/(]/.test(prevChar)) {
+        label = labelKind(lm[1]!);
+        labelStart = m.index - lm[0].length;
+      }
+    }
+    // numeri multipli separati da " - " o " / " nello stesso match
+    const pieces = digits.length > 13 && /\s[-/–]\s|\s{2,}/.test(raw) ? raw.split(/\s[-/–]\s|\s{2,}/) : [raw];
+    for (const p of pieces) {
+      if (digitsOf(p).length >= 6) hits.push({ raw: p.trim(), label, origin: seg.origin, index: seg.index });
+    }
+    removals.push([labelStart, m.index + m[0].length]);
+    lastEnd = m.index + m[0].length;
+  }
+  if (hits.length === 0) return null;
+  for (const [s, e] of removals.reverse()) rest = rest.slice(0, s) + ' ' + rest.slice(e);
+  return { hits, rest: residual(rest) };
+}
+
+interface ParsedPhone {
+  value: string;
+  valid: boolean;
+  type: string | undefined;
+}
+
+export function parsePhone(raw: string): ParsedPhone {
+  let cleaned = raw.replace(/\(0\)/g, '').replace(/[^\d+]/g, '');
+  if (cleaned.startsWith('00')) cleaned = '+' + cleaned.slice(2);
+  const pn = parsePhoneNumberFromString(cleaned, 'IT');
+  if (pn && pn.isValid()) return { value: pn.number, valid: true, type: pn.getType() };
+  return { value: raw.trim(), valid: false, type: undefined };
+}
+
+/* ------------------------------------------------------------------ */
+/* Indirizzo                                                           */
+/* ------------------------------------------------------------------ */
+
+interface AddressParts {
+  street?: string;
+  postalCode?: string;
+  city?: string;
+  province?: string;
+  country?: string;
+  uncertain: boolean;
+}
+
+function findCountry(text: string): { country: string; rest: string } | null {
+  const parts = text.split(/\s*[-–,/]\s*|\s+(?=\()/);
+  for (const p of parts) {
+    const key = normalizeText(p.replace(/[()]/g, ''));
+    if (COUNTRIES[key]) {
+      const rest = cleanLine(text.replace(p, ' ').replace(/[,–-]\s*$/, ''));
+      return { country: COUNTRIES[key]!, rest };
+    }
+  }
+  return null;
+}
+
+function parseCapCity(text: string): AddressParts | null {
+  // "20121 Milano (MI)", "I-20121 Milano MI", "20121 - Milano - MI"
+  const m = text.match(/^(?:(?:I|IT)\s?-\s?)?(\d{5})\s*[-–]?\s*([\p{L}' .]+?)\s*(?:\(\s*([A-Za-z]{2})\s*\)|[-–]\s*([A-Z]{2})|\s([A-Z]{2}))?\s*$/u);
+  if (m) {
+    const prov = (m[3] ?? m[4] ?? m[5] ?? '').toUpperCase();
+    const city = titleCaseCity(m[2]!.trim());
+    if (!city) return null;
+    if (prov) return { postalCode: m[1], city, province: prov, uncertain: !PROVINCES.has(prov) };
+    return { postalCode: m[1], city, uncertain: true };
+  }
+  // USA: "New York, NY 10001"
+  const us = text.match(/^([\p{L} .'-]+),\s*([A-Z]{2})\s+(\d{5}(?:-\d{4})?)$/u);
+  if (us) return { city: us[1]!.trim(), province: us[2], postalCode: us[3], uncertain: true };
+  // UK: "London EC1A 1BB"
+  const uk = text.match(/^([\p{L} .'-]+?)\s+([A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})$/u);
+  if (uk) return { city: uk[1]!.trim(), postalCode: uk[2], uncertain: true };
+  // Città seguita da CAP (es. "Paris 75001")
+  return null;
+}
+
+function titleCaseCity(s: string): string {
+  const t = s.replace(/\s+/g, ' ').trim();
+  if (t !== t.toUpperCase()) return t;
+  return t.split(' ').map(titleCase).join(' ');
+}
+
+function parseAddressSeg(text: string): AddressParts | null {
+  let t = text.replace(/^(indirizzo|address|sede(?:\s+legale|\s+operativa)?|head\s*office|ufficio)\s*[.:]?\s*/i, '');
+  const parts: AddressParts = { uncertain: false };
+  const c = findCountry(t);
+  if (c && c.rest !== t) {
+    parts.country = c.country;
+    t = c.rest;
+  }
+  const capMatch = t.match(/(?:^|[\s,–-])((?:I|IT)\s?-\s?)?\d{5}\b/);
+  if (capMatch && capMatch.index !== undefined) {
+    const start = capMatch.index + (capMatch[0].match(/^[\s,–-]/) ? 1 : 0);
+    const before = cleanLine(t.slice(0, start).replace(/[,\s–-]+$/, ''));
+    const after = t.slice(start);
+    const cc = parseCapCity(after);
+    if (cc) {
+      if (before) {
+        if (STREET_IT.test(before) || (/\d/.test(before) && STREET_FOREIGN.test(before))) {
+          parts.street = before;
+          if (!STREET_IT.test(before)) cc.uncertain = true;
+        } else if (/\d/.test(before)) {
+          parts.street = before;
+          cc.uncertain = true;
+        } else return null;
+      }
+      return { ...parts, ...cc, uncertain: parts.uncertain || cc.uncertain, country: parts.country };
+    }
+  }
+  if (STREET_IT.test(t)) {
+    // "Via Roma, 12" o "Via Roma 12 - 20121 Milano" già gestito sopra
+    return { ...parts, street: cleanLine(t), uncertain: !/\d/.test(t) };
+  }
+  if (/^\d+[a-z]?\s+\p{L}/u.test(t) && STREET_FOREIGN.test(t)) return { ...parts, street: t, uncertain: true };
+  if (/\p{L}\s+\d+[a-z]?$/u.test(t) && STREET_FOREIGN.test(t)) return { ...parts, street: t, uncertain: true };
+  const cc = parseCapCity(t);
+  if (cc && (cc.province || /^(?:I|IT)?\s?-?\s?\d{5}/.test(t))) return { ...parts, ...cc, country: parts.country };
+  if (cc && (cc.postalCode?.match(/[A-Z]/) || cc.province)) return { ...parts, ...cc, country: parts.country };
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Funzione principale                                                 */
+/* ------------------------------------------------------------------ */
+
+export function extractContact(front: OcrSideResult | null, back: OcrSideResult | null): Extracted {
+  const out = emptyExtracted();
+  const notes: string[] = [];
+  const segs = collectSegments(front, back);
+
+  const set = (key: FieldKey, value: string, source: string | null, uncertain = false) => {
+    out[key] = { value, uncertain, source };
+  };
+  const addSeg = (text: string, like: Seg) => {
+    if (hasMeaning(text) && text.length >= 2) segs.push({ ...like, text, used: false });
+  };
+
+  /* --- email --- */
+  const emails: Array<{ value: string; origin: string }> = [];
+  for (const seg of [...segs]) {
+    if (seg.used) continue;
+    const fixed = fixEmailSpacing(seg.text);
+    const found = fixed.match(EMAIL_RE);
+    if (!found) continue;
+    seg.used = true;
+    for (const e of found) emails.push({ value: e.toLowerCase(), origin: seg.origin });
+    let rest = fixed;
+    for (const e of found) rest = rest.replace(e, ' ');
+    addSeg(residual(rest), seg);
+  }
+  if (emails[0]) set('email', emails[0].value, emails[0].origin);
+  for (const e of emails.slice(1)) notes.push(`Email: ${e.value}`);
+
+  /* --- sito --- */
+  const sites: Array<{ value: string; origin: string }> = [];
+  for (const seg of [...segs]) {
+    if (seg.used) continue;
+    URL_RE.lastIndex = 0;
+    const found: string[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = URL_RE.exec(seg.text))) {
+      const full = m[0];
+      const tld = (m[1] ?? '').toLowerCase();
+      const explicit = /^(https?:\/\/|www\.)/i.test(full);
+      const prev = seg.text[m.index - 1];
+      if (prev && /[@\w.]/.test(prev)) continue;
+      if (!explicit && !TLDS.has(tld)) continue;
+      if (!explicit && /^\p{Lu}/u.test(full) && full.split('.').length === 2 && full.length < 6) continue;
+      // escludi forme giuridiche e abbreviazioni ("S.r.l.", "P.za")
+      if (!explicit && /^[a-z]\.[a-z]/i.test(full)) continue;
+      found.push(full.replace(/[.,;]+$/, ''));
+    }
+    if (found.length === 0) continue;
+    seg.used = true;
+    for (const f of found) sites.push({ value: f, origin: seg.origin });
+    let rest = seg.text;
+    for (const f of found) rest = rest.replace(f, ' ');
+    addSeg(residual(rest), seg);
+  }
+  if (sites[0]) set('website', sites[0].value, sites[0].origin);
+  for (const s of sites.slice(1)) notes.push(`Web: ${s.value}`);
+
+  /* --- righe da note (P.IVA, social...) prima dei telefoni --- */
+  for (const seg of segs) {
+    if (!seg.used && NOTE_RE.test(seg.text)) {
+      seg.used = true;
+      notes.push(seg.text);
+    }
+  }
+
+  /* --- telefoni --- */
+  const hits: PhoneHit[] = [];
+  for (const seg of [...segs]) {
+    if (seg.used) continue;
+    // riga indirizzo con CAP: non cercare telefoni
+    if (STREET_IT.test(seg.text) && !/(tel|cell|fax|ph|mob)/i.test(seg.text)) continue;
+    const r = findPhones(seg);
+    if (!r) continue;
+    seg.used = true;
+    hits.push(...r.hits);
+    addSeg(r.rest, seg);
+  }
+  const phoneNotes: string[] = [];
+  const assign = (hit: PhoneHit, target: 'phone' | 'mobile', forceUncertain: boolean) => {
+    const p = parsePhone(hit.raw);
+    if (!out[target].value) {
+      set(target, p.value, hit.origin, forceUncertain || !p.valid);
+      return true;
+    }
+    phoneNotes.push(`${target === 'mobile' ? 'Cellulare' : 'Tel'}: ${p.value}`);
+    return false;
+  };
+  for (const h of hits) {
+    if (h.label === 'fax') phoneNotes.push(`Fax: ${parsePhone(h.raw).value}`);
+    else if (h.label === 'mobile') assign(h, 'mobile', false);
+    else if (h.label === 'phone') assign(h, 'phone', false);
+  }
+  for (const h of hits) {
+    if (h.label !== null) continue;
+    const p = parsePhone(h.raw);
+    if (p.valid && p.type === 'MOBILE') assign(h, 'mobile', false);
+    else if (p.valid && p.type === 'FIXED_LINE') assign(h, 'phone', false);
+    else assign(h, 'phone', true);
+  }
+
+  /* --- indirizzo --- */
+  let addressDone = false;
+  let addressLines = 0;
+  for (const seg of segs) {
+    if (seg.used) continue;
+    const a = parseAddressSeg(seg.text);
+    if (!a) {
+      // paese su riga a sé
+      const ckey = normalizeText(seg.text.replace(/[()]/g, ''));
+      if (COUNTRIES[ckey] && !out.country.value) {
+        seg.used = true;
+        set('country', COUNTRIES[ckey]!, seg.origin);
+      }
+      continue;
+    }
+    const isNewAddress = (a.street && out.street.value) || (a.postalCode && out.postalCode.value);
+    if (addressDone || isNewAddress) {
+      seg.used = true;
+      notes.push(seg.text);
+      continue;
+    }
+    seg.used = true;
+    addressLines += 1;
+    if (a.street) set('street', a.street, seg.origin, a.uncertain);
+    if (a.postalCode) set('postalCode', a.postalCode, seg.origin, a.uncertain);
+    if (a.city) set('city', a.city, seg.origin, a.uncertain);
+    if (a.province) set('province', a.province, seg.origin, a.uncertain);
+    if (a.country) set('country', a.country, seg.origin);
+    if (out.street.value && out.postalCode.value) addressDone = true;
+    if (addressLines >= 3) addressDone = true;
+  }
+
+  /* --- azienda, persona, ruolo --- */
+  const emailLocal = out.email.value ? out.email.value.split('@')[0]! : null;
+  const domains = new Set<string>();
+  for (const v of [out.email.value.split('@')[1] ?? '', out.website.value.replace(/^https?:\/\//i, '').split('/')[0] ?? '']) {
+    const d = domainLabel(v);
+    if (d.length >= 3 && !GENERIC_DOMAINS.has(d)) domains.add(d);
+  }
+  const free = () => segs.filter((s) => !s.used);
+  const matchesDomain = (text: string) => {
+    const k = alnumKey(text);
+    if (k.length < 3) return false;
+    for (const d of domains) {
+      if (k.includes(d) || (k.length >= 4 && d.includes(k))) return true;
+    }
+    return false;
+  };
+
+  // persona
+  const tokens = emailLocal ? emailTokens(emailLocal) : [];
+  const personCands = free().filter((s) => isPersonShaped(s.text));
+  let person: Seg | null = null;
+  let personScore = -1;
+  for (const c of personCands) {
+    const sc = emailScore(c.text, tokens) * 10 + (matchesDomain(c.text) ? -3 : 0) + (c.index <= 2 ? 1 : 0);
+    if (sc > personScore) {
+      person = c;
+      personScore = sc;
+    }
+  }
+  if (person && matchesDomain(person.text) && emailScore(person.text, tokens) === 0 && personCands.length === 1) {
+    // es. "Rossi Impianti" con dominio rossiimpianti.it: è l'azienda
+    person = null;
+  }
+  if (person) {
+    person.used = true;
+    const split = splitName(person.text, emailLocal);
+    const multipleCandidates = personCands.length > 1 && !split.emailMatch;
+    const unc = !split.certain || multipleCandidates;
+    set('firstName', split.first.map(titleCase).join(' '), person.origin, unc);
+    set('lastName', split.last.map(titleCase).join(' '), person.origin, unc);
+  }
+
+  // azienda
+  const legal = free().filter((s) => LEGAL_FORM.test(s.text));
+  let company: Seg | null = legal.find((s) => matchesDomain(s.text)) ?? legal[0] ?? null;
+  let companyUncertain = false;
+  if (!company) company = free().find((s) => matchesDomain(s.text) && !/\d/.test(s.text) && !ROLE_RE.test(s.text)) ?? null;
+  if (!company) {
+    // segnale debole: testo nettamente più alto della mediana
+    const cands = free().filter((s) => s.height > 0 && !/\d|@/.test(s.text) && !ROLE_RE.test(s.text) && s.text.length >= 3);
+    const heights = segs.filter((s) => s.height > 0).map((s) => s.height).sort((a, b) => a - b);
+    const median = heights[Math.floor(heights.length / 2)] ?? 0;
+    const best = cands.sort((a, b) => b.height - a.height)[0];
+    if (best && median > 0 && best.height >= median * 1.3) {
+      company = best;
+      companyUncertain = true;
+    }
+  }
+  if (company) {
+    company.used = true;
+    set('company', company.text, company.origin, companyUncertain);
+  }
+
+  // ruolo: la riga con parola chiave più vicina al nome
+  const roles = free().filter((s) => ROLE_RE.test(s.text) && !/@|\d{4,}/.test(s.text) && s.text.split(' ').length <= 8);
+  if (roles.length > 0) {
+    const ref = person?.index ?? company?.index ?? 0;
+    roles.sort((a, b) => Math.abs(a.index - ref) - Math.abs(b.index - ref));
+    const role = roles[0]!;
+    role.used = true;
+    set('title', role.text, role.origin);
+  }
+
+  /* --- note: righe significative non classificate --- */
+  for (const s of segs) {
+    if (s.used) continue;
+    if (!hasMeaning(s.text) || s.text.replace(/[^\p{L}\p{N}]/gu, '').length < 3) continue;
+    notes.push(s.text);
+    s.used = true;
+  }
+  const allNotes = [...phoneNotes, ...notes];
+  if (allNotes.length > 0) set('notes', allNotes.join('\n'), null);
+  return out;
+}

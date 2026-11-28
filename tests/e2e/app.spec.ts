@@ -1,0 +1,208 @@
+import { join } from 'node:path';
+import { cardsDir, expect, scanCard, SHARE_MOCK, shot, startPreview, stopPreview, test } from './fixtures';
+
+test('apertura, stato vuoto e navigazione', async ({ app: page }, info) => {
+  await expect(page.getByText('I tuoi contatti, senza digitare.')).toBeVisible();
+  await expect(page.getByText('Nessun biglietto ancora.')).toBeVisible();
+  await expect(page.getByTestId('total-count')).toHaveText('0 scansioni');
+  await shot(page, 'home-vuota', info.project.name);
+  await page.getByRole('button', { name: 'Archivio' }).click();
+  await expect(page.getByRole('heading', { name: 'Archivio', level: 1 })).toBeVisible();
+  await expect(page.getByText("L'archivio è vuoto.")).toBeVisible();
+  await page.getByRole('button', { name: 'Home' }).click();
+  await expect(page.getByRole('button', { name: 'Nuovo biglietto' })).toBeInViewport();
+});
+
+test('flusso completo: fronte+retro, OCR, modifica, vCard, persistenza, ricerca, eliminazione', async ({ app: page }, info) => {
+  await scanCard(page, 'rossi-front-photo.jpg', 'rossi-back-photo.jpg', 'camera');
+  await expect(page.locator('#f-email')).toHaveValue('mario.rossi@acmeimpianti.it');
+  await expect(page.locator('#f-firstName')).toHaveValue('Mario');
+  await expect(page.locator('#f-lastName')).toHaveValue('Rossi');
+  await expect(page.locator('#f-mobile')).toHaveValue('+393331234567');
+  await expect(page.locator('#f-city')).toHaveValue('Milano');
+  await expect(page.locator('#f-notes')).toHaveValue(/P\.IVA 01234567890/);
+  await shot(page, 'revisione', info.project.name);
+
+  // modifica
+  await page.locator('#f-title').fill('Direttore Commerciale');
+  await page.locator('#f-company').fill('ACME Impianti S.r.l. — Milano');
+  await page.locator('#f-company').blur();
+  await expect(page.getByTestId('save-state')).toHaveText('Modifiche salvate');
+
+  // esportazione: File condiviso intercettato
+  await page.getByRole('button', { name: 'Esporta nei Contatti' }).click();
+  await expect(page.getByText("Condivisione completata — completa il salvataggio nell'interfaccia di iOS")).toBeVisible();
+  const shared = await page.evaluate(async () => {
+    const f = (window as unknown as { __shared: File[] }).__shared[0]!;
+    return { name: f.name, type: f.type, text: await f.text() };
+  });
+  expect(shared.name).toBe('Mario Rossi.vcf');
+  expect(shared.type).toBe('text/vcard');
+  expect(shared.text.startsWith('BEGIN:VCARD\r\nVERSION:3.0\r\nN:Rossi;Mario;;;\r\nFN:Mario Rossi\r\n')).toBe(true);
+  expect(shared.text).toContain('TITLE:Direttore Commerciale\r\n');
+  expect(shared.text).toContain('ORG:ACME Impianti S.r.l. — Milano\r\n');
+  expect(shared.text).toContain('EMAIL;TYPE=INTERNET,WORK:mario.rossi@acmeimpianti.it\r\n');
+  expect(shared.text).toContain('TEL;TYPE=CELL,VOICE:+393331234567\r\n');
+  expect(shared.text.endsWith('END:VCARD\r\n')).toBe(true);
+
+  await page.getByRole('button', { name: 'Fine' }).click();
+  await expect(page.getByRole('heading', { name: 'Mario Rossi' })).toBeVisible();
+  await expect(page.getByTestId('export-state')).toHaveText(/^Esportato il /);
+  await shot(page, 'dettaglio', info.project.name);
+
+  // persistenza dopo il ricaricamento
+  await page.reload();
+  await expect(page.getByTestId('total-count')).toHaveText('1 scansione');
+  await shot(page, 'home-con-dati', info.project.name);
+  await page.getByRole('button', { name: 'Archivio' }).click();
+  await page.getByRole('searchbox').fill('acmé');
+  await expect(page.getByTestId('archive-count')).toHaveText(/^1 di 1/);
+  await page.getByRole('searchbox').fill('inesistente');
+  await expect(page.getByText('Nessun risultato.')).toBeVisible();
+  await page.getByRole('searchbox').fill('ROSSI');
+  await shot(page, 'archivio', info.project.name);
+  await page.getByRole('button', { name: /Mario Rossi/ }).click();
+  await expect(page.getByText('Direttore Commerciale')).toBeVisible();
+
+  // modifica dal dettaglio
+  await page.getByRole('button', { name: 'Modifica' }).click();
+  await page.locator('#f-firstName').fill('Marco');
+  await page.getByRole('button', { name: 'Fine' }).click();
+  await expect(page.getByRole('heading', { name: 'Marco Rossi' })).toBeVisible();
+
+  // eliminazione con conferma
+  await page.getByRole('button', { name: 'Elimina' }).click();
+  await expect(page.getByRole('dialog', { name: 'Eliminare questa scansione?' })).toBeVisible();
+  await shot(page, 'conferma-elimina', info.project.name);
+  await page.getByRole('dialog').getByRole('button', { name: 'Elimina' }).click();
+  await expect(page.getByText("L'archivio è vuoto.")).toBeVisible();
+});
+
+test('Salta retro, campo incerto, annullamento condivisione', async ({ app: page }) => {
+  await scanCard(page, 'smith-front-photo.jpg', null);
+  await expect(page.locator('#f-email')).toHaveValue('john.smith@northwind.co.uk');
+  // indirizzo estero → incerto, il segnale scompare alla modifica
+  const street = page.locator('.field', { has: page.locator('#f-street') });
+  await expect(street.getByText('Da verificare')).toBeVisible();
+  await page.locator('#f-street').fill('221B Baker Street');
+  await expect(street.getByText('Da verificare')).toHaveCount(0);
+  // durante la digitazione la barra con "Esporta" è nascosta
+  await expect(page.getByRole('button', { name: 'Esporta nei Contatti' })).toBeHidden();
+  await page.locator('#f-street').blur();
+  await page.evaluate(() => ((window as unknown as { __shareMode: string }).__shareMode = 'abort'));
+  await page.getByRole('button', { name: 'Esporta nei Contatti' }).click();
+  await page.waitForTimeout(500);
+  await expect(page.getByText(/Condivisione completata/)).toHaveCount(0);
+  await page.getByRole('button', { name: 'Fine' }).click();
+  await expect(page.getByTestId('export-state')).toHaveText('Non ancora esportato');
+});
+
+test('senza Web Share (browser, non standalone): download del .vcf', async ({ page, external }) => {
+  void external;
+  await page.goto('./');
+  await scanCard(page, 'deluca-front.png', null);
+  await expect(page.locator('#f-lastName')).toHaveValue('De Luca');
+  const dl = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Esporta nei Contatti' }).click();
+  const d = await dl;
+  expect(d.suggestedFilename()).toBe('Giovanni De Luca.vcf');
+  await expect(page.getByText(/File \.vcf scaricato/)).toBeVisible();
+  await page.getByRole('button', { name: 'Fine' }).click();
+  // lastExportedAt registrato solo a condivisione riuscita
+  await expect(page.getByTestId('export-state')).toHaveText('Non ancora esportato');
+});
+
+test('file non valido: messaggio chiaro e Copia dettagli', async ({ app: page }, info) => {
+  await page.getByRole('button', { name: 'Nuovo biglietto' }).click();
+  await page.getByTestId('gallery-front').setInputFiles(join(cardsDir, 'not-an-image.txt'));
+  await expect(page.getByText("Il file scelto non è un'immagine.")).toBeVisible();
+  await page.getByTestId('gallery-front').setInputFiles(join(cardsDir, 'broken.jpg'));
+  await expect(page.getByText(/Impossibile leggere l'immagine|Impossibile usare questa immagine/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Copia dettagli' })).toBeVisible();
+  await shot(page, 'errore-file', info.project.name);
+  // stato invariato: si può ancora scattare
+  await expect(page.getByRole('button', { name: 'Scatta' })).toBeEnabled();
+});
+
+test('bozza ripresa dopo il ricaricamento della pagina', async ({ app: page }, info) => {
+  await page.getByRole('button', { name: 'Nuovo biglietto' }).click();
+  await page.getByTestId('camera-front').setInputFiles(join(cardsDir, 'vertical-front-photo.jpg'));
+  await page.getByRole('button', { name: 'Conferma' }).click();
+  await expect(page.getByRole('heading', { name: 'Fotografa il retro' })).toBeVisible();
+  await page.reload(); // come iOS al ritorno dalla fotocamera
+  await expect(page.getByRole('dialog', { name: 'Scansione in sospeso' })).toBeVisible();
+  await shot(page, 'bozza', info.project.name);
+  await page.getByRole('dialog').getByRole('button', { name: 'Riprendi' }).click();
+  await expect(page.getByRole('heading', { name: 'Fotografa il retro' })).toBeVisible();
+  await shot(page, 'scansione-retro', info.project.name);
+  await page.getByRole('button', { name: 'Salta retro' }).click();
+  await expect(page.getByRole('heading', { name: 'Revisione' })).toBeVisible({ timeout: 150_000 });
+  await expect(page.locator('#f-email')).toHaveValue('chiara.russo@orion.it');
+});
+
+test('backup: esportazione e reimportazione con ID già presenti saltati', async ({ app: page }) => {
+  await scanCard(page, 'bianchi-front.png', null);
+  await page.getByRole('button', { name: 'Fine' }).click();
+  await page.getByRole('button', { name: 'Archivio' }).first().click();
+  await page.getByRole('button', { name: 'Esporta backup' }).click();
+  await page.getByRole('button', { name: 'Condividi backup' }).click();
+  const backup = await page.evaluate(async () => {
+    const f = (window as unknown as { __shared: File[] }).__shared[0]!;
+    return { name: f.name, text: await f.text() };
+  });
+  expect(backup.name).toMatch(/^CardScan-backup-\d{4}-\d{2}-\d{2}\.json$/);
+  const parsed = JSON.parse(backup.text);
+  expect(parsed.app).toBe('cardscan');
+  expect(parsed.scans).toHaveLength(1);
+  expect(parsed.scans[0].images.length).toBeGreaterThanOrEqual(2);
+  const buf = Buffer.from(backup.text);
+  // stesso file: tutto saltato
+  await page.getByTestId('backup-input').setInputFiles({ name: 'b.json', mimeType: 'application/json', buffer: buf });
+  await expect(page.getByText('Importate 0, saltate 1 (già presenti).')).toBeVisible();
+  await page.getByRole('button', { name: 'OK' }).click();
+  // dopo l'eliminazione: reimportata
+  await page.getByRole('button', { name: /Bianchi/ }).click();
+  await page.getByRole('button', { name: 'Elimina' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Elimina' }).click();
+  await expect(page.getByText("L'archivio è vuoto.")).toBeVisible();
+  await page.getByTestId('backup-input').setInputFiles({ name: 'b.json', mimeType: 'application/json', buffer: buf });
+  await expect(page.getByText('Importate 1, saltate 0 (già presenti).')).toBeVisible();
+  await page.getByRole('button', { name: 'OK' }).click();
+  await expect(page.getByTestId('archive-count')).toHaveText(/^1 scansione/);
+});
+
+test('service worker attivo, ricaricamento e OCR offline (server spento)', async ({ page }, info) => {
+  // Server dedicato: spegnerlo rende l'app davvero offline, senza routing di Playwright
+  // (che in WebKit intercetta le navigazioni prima del service worker).
+  const port = 4200 + info.config.projects.findIndex((p) => p.name === info.project.name);
+  const server = await startPreview(port);
+  const requests: string[] = [];
+  page.on('request', (r) => requests.push(r.url()));
+  try {
+    await page.addInitScript(SHARE_MOCK);
+    await page.goto(`http://localhost:${port}/cardscan/`);
+    await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
+    await page.reload(); // la pagina passa sotto il controllo del service worker
+    await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller), { timeout: 30_000 }).toBe(true);
+    await expect
+      .poll(
+        () =>
+          page.evaluate(async () => {
+            let n = 0;
+            for (const k of await caches.keys()) n += (await (await caches.open(k)).keys()).filter((r) => r.url.includes('/tesseract/')).length;
+            return n;
+          }),
+        { timeout: 60_000 },
+      )
+      .toBe(6);
+  } finally {
+    await stopPreview(server);
+  }
+  // server spento: ricaricamento e OCR completo dalla cache del service worker
+  await page.reload();
+  await expect(page.getByText('I tuoi contatti, senza digitare.')).toBeVisible();
+  await scanCard(page, 'rossi-front.png', null);
+  await expect(page.locator('#f-email')).toHaveValue('mario.rossi@acmeimpianti.it');
+  await shot(page, 'offline-revisione', info.project.name);
+  expect(requests.filter((u) => !u.startsWith(`http://localhost:${port}/`) && !u.startsWith('blob:') && !u.startsWith('data:'))).toEqual([]);
+});
