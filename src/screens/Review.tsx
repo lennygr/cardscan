@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type HTMLInputTypeAttribute } from 'react';
+import { useEffect, useRef, useState, type HTMLInputTypeAttribute } from 'react';
 import type { Nav } from '../App';
 import { ErrorBox, ExportStepsSheet, formatDate, Lightbox, StoredImage } from '../components/common';
 import { IconAlert, IconCheck, IconShare } from '../components/Icons';
@@ -6,7 +6,7 @@ import { getScan, updateScan } from '../lib/db';
 import { toAppError, type AppError } from '../lib/errors';
 import { SHARE_STEPS, SHARE_SUCCESS, useExport } from '../lib/useExport';
 import type { ContactData, FieldKey, ScanRecord, Side } from '../lib/types';
-import { buildVCardFile, canExport } from '../lib/vcard';
+import { canExport } from '../lib/vcard';
 
 interface FieldDef {
   key: FieldKey;
@@ -119,8 +119,7 @@ export function Review({ nav, id }: { nav: Nav; id: string }) {
     saveTimer.current = setTimeout(() => void flush(), 400);
   };
 
-  // File vCard pronto prima del tocco (Safari richiede navigator.share senza await precedenti)
-  const file = useMemo(() => (edited && canExport(edited) ? buildVCardFile(edited) : null), [edited]);
+  const exportable = Boolean(edited && canExport(edited));
 
   // durante la digitazione: barra inferiore nascosta e campo attivo visibile sopra la tastiera
   useEffect(() => {
@@ -171,7 +170,6 @@ export function Review({ nav, id }: { nav: Nav; id: string }) {
           Fine
         </button>
       </header>
-      <p className="muted small center review-tip">Per un campo mancante puoi usare anche la scansione del testo di iOS dal menu del campo.</p>
 
       <div className="thumbs">
         <StoredImage scanId={id} side="front" alt="Fronte" className="thumb-img" onClick={() => setZoom('front')} />
@@ -232,15 +230,15 @@ export function Review({ nav, id }: { nav: Nav; id: string }) {
       {exporter.error && <ErrorBox error={exporter.error} />}
 
       <div className="action-dock review-dock">
-        {!file && <p className="muted small center">Inserisci almeno nome, cognome o azienda per esportare.</p>}
+        {!exportable && <p className="muted small center">Inserisci almeno nome, cognome o azienda per esportare.</p>}
         <button
           type="button"
           className="btn btn-primary btn-large btn-block"
-          disabled={!file}
+          disabled={!exportable}
           onClick={() => {
-            if (!file) return;
-            // sincrono: nessun await prima di navigator.share
-            exporter.run(file, id, async () => {
+            if (!exportable) return;
+            // sincrono: nessun await prima dell'apertura della scheda o di navigator.share
+            exporter.run(edited, id, async () => {
               await flush();
               const s = await getScan(id);
               if (s) setScan(s);

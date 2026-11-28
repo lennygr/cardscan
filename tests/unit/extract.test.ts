@@ -165,22 +165,22 @@ info@dolcevita.it`),
 
   it('9. retro duplicato (biglietto bilingue): righe uguali non ripetute', () => {
     const front = side(`Chiara Russo\nMarketing Manager\nOrion S.p.A.\nchiara.russo@orion.it\nTel. 06 4567890`);
-    const back = side(`Chiara Russo\nMarketing Manager\nOrion S.p.A.\nchiara.russo@orion.it\nTel. 06 4567890\nP.IVA 01234567890`);
+    const back = side(`Chiara Russo\nMarketing Manager\nOrion S.p.A.\nchiara.russo@orion.it\nTel. 06 4567890\nP.IVA 01740780182`);
     const r = extractContact(front, back);
     expect(r.firstName.value).toBe('Chiara');
     expect(r.company.value).toBe('Orion S.p.A.');
     expect(r.phone.value).toBe('+39064567890');
-    expect(r.notes.value).toBe('P.IVA: 01234567890');
+    expect(r.notes.value).toBe('P.IVA: 01740780182');
     expect(r.mobile.value).toBe('');
   });
 
   it('10. P.IVA e C.F. non diventano telefoni', () => {
-    const r = extractContact(side(`Studio Tecnico Gialli\nIng. Marco Gialli\nP.IVA 04567890123\nC.F. GLLMRC80A01H501Z\nCell 340 1112223`), null);
+    const r = extractContact(side(`Studio Tecnico Gialli\nIng. Marco Gialli\nP.IVA 12345678903\nC.F. GLLMRC80A01H501Z\nCell 340 1112223`), null);
     expect(r.mobile.value).toBe('+393401112223');
     expect(r.phone.value).toBe('');
     expect(r.firstName.value).toBe('Marco');
     expect(r.lastName.value).toBe('Gialli');
-    expect(r.notes.value).toContain('P.IVA: 04567890123');
+    expect(r.notes.value).toContain('P.IVA: 12345678903');
     expect(r.notes.value).toContain('C.F.: GLLMRC80A01H501Z');
   });
 

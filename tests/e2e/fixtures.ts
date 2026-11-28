@@ -43,7 +43,7 @@ export const test = base.extend<Fixtures>({
   },
 });
 
-export { expect };
+export { expect, makeCards };
 
 export async function shot(page: Page, name: string, project: string) {
   await page.waitForTimeout(350); // fine delle transizioni CSS

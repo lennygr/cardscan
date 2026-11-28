@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { confirmsDomain, extractContact, isValidPartitaIva, trimStreet } from '../../src/lib/extract';
+import { companyFromLabel, confirmsDomain, extractContact, fixFiscalOcr, isValidPartitaIva, trimStreet } from '../../src/lib/extract';
 import { cleanOcrLine, joinSpacedDigits } from '../../src/lib/ocr-clean';
 import type { OcrLine, OcrSideResult } from '../../src/lib/types';
 import { side } from './helpers';
@@ -68,6 +68,15 @@ describe('regressione: biglietto reale (anonimizzato)', () => {
   }
 });
 
+describe('regressione: stesso biglietto senza le righe del logo', () => {
+  it('azienda dal dominio, da verificare; ragione sociale completa', () => {
+    const lines = REAL_CASE.filter((l) => !['G olandia :', 'iocolandia :'].includes(l.text));
+    const r = extractContact({ text: lines.map((l) => l.text).join('\n'), confidence: 70, lines }, null);
+    expect(r.company).toMatchObject({ value: 'Giocolandia', uncertain: true });
+    expect(r.notes.value).toContain('Ragione sociale: Giocolandia di Marta Bianchi & C. sas');
+  });
+});
+
 describe('Partita IVA', () => {
   it('controllo di validità', () => {
     expect(isValidPartitaIva('12345678903')).toBe(true);
@@ -92,6 +101,22 @@ describe('Partita IVA', () => {
     expect(extractContact(side('P. IVA 01740780182'), null).notes.value).toBe('P.IVA: 01740780182');
     expect(extractContact(side('Partita IVA: 01740780182'), null).notes.value).toBe('P.IVA: 01740780182');
     expect(extractContact(side('VAT IT01740780182'), null).notes.value).toBe('P.IVA: IT01740780182');
+  });
+  it('confusioni OCR: 1/l/| per I, O per 0 (caso reale)', () => {
+    expect(fixFiscalOcr('P.1.1T0174O780182')).toBe('P.1.IT01740780182');
+    const a = extractContact(side('C.F. eP.1.1T01740780182'), null);
+    expect(a.notes).toMatchObject({ value: 'C.F./P.IVA: IT01740780182', uncertain: false });
+    expect(a.phone.value).toBe('');
+    expect(extractContact(side('P.IVA IT 0174O780182'), null).notes.value).toBe('P.IVA: IT01740780182');
+    expect(extractContact(side('P.l. lT01740780182'), null).notes.value).toBe('P.IVA: IT01740780182');
+    expect(extractContact(side('P.|. IT 01740780182'), null).notes.value).toBe('P.IVA: IT01740780182');
+    expect(extractContact(side('C.F 01740780182'), null).notes.value).toBe('C.F.: 01740780182');
+  });
+  it('controllo fallito: riga com\'è nelle Note, da verificare, mai telefono', () => {
+    const r = extractContact(side('P.IVA 01234567890'), null);
+    expect(r.notes).toMatchObject({ value: 'P.IVA 01234567890', uncertain: true });
+    expect(r.phone.value).toBe('');
+    expect(r.mobile.value).toBe('');
   });
   it('IT + 11 cifre o 11 cifre valide senza etichetta telefonica non sono telefoni', () => {
     const a = extractContact(side('IT01740780182'), null);
@@ -170,11 +195,17 @@ describe('PEC', () => {
 });
 
 describe('ragione sociale e insegna', () => {
-  it('"di Nome Cognome & C. snc" senza insegna confermata', () => {
+  // regola cambiata su richiesta dell'utente: senza logo l'azienda viene dal dominio, da verificare
+  it('"di Nome Cognome & C. snc" senza insegna confermata: azienda dal dominio', () => {
     const r = extractContact(side('di Paolo Neri & C. snc\ninfo@arcobaleno.it'), null);
     expect(r.firstName).toMatchObject({ value: 'Paolo', uncertain: true });
     expect(r.lastName).toMatchObject({ value: 'Neri', uncertain: true });
     expect(r.title.value).toBe('');
+    expect(r.company).toMatchObject({ value: 'Arcobaleno', uncertain: true });
+    expect(r.notes.value).toBe('Ragione sociale: Arcobaleno di Paolo Neri & C. snc');
+  });
+  it('senza ragione sociale né dominio utile: nota invariata', () => {
+    const r = extractContact(side('di Paolo Neri & C. snc\npaolo.neri@gmail.com'), null);
     expect(r.company.value).toBe('');
     expect(r.notes.value).toBe('Ragione sociale: di Paolo Neri & C. snc');
   });
@@ -190,9 +221,24 @@ describe('ragione sociale e insegna', () => {
     expect(r.company).toMatchObject({ value: 'Mondobimbi', uncertain: true });
     expect(r.notes.value).toBe('');
   });
-  it('senza conferma l\'azienda resta vuota (mai dal solo dominio)', () => {
+  it('senza conferma: azienda dal dominio del sito, da verificare', () => {
     const r = extractContact(side('Mario Rossi\nmario@mondobimbi.it\nwww.mondobimbi.it'), null);
-    expect(r.company.value).toBe('');
+    expect(r.company).toMatchObject({ value: 'Mondobimbi', uncertain: true });
+  });
+  it('dominio con trattino → parole con iniziale maiuscola', () => {
+    expect(companyFromLabel('rossi-impianti')).toBe('Rossi Impianti');
+    expect(companyFromLabel('rossi_impianti')).toBe('Rossi Impianti');
+    const r = extractContact(side('Mario Rossi\nmario.rossi@gmail.com\nwww.rossi-impianti.it'), null);
+    expect(r.company).toMatchObject({ value: 'Rossi Impianti', uncertain: true });
+  });
+  it('sito assente: dominio dell\'email', () => {
+    const r = extractContact(side('Mario Rossi\nmario@rossi-impianti.it'), null);
+    expect(r.company).toMatchObject({ value: 'Rossi Impianti', uncertain: true });
+  });
+  it('solo dominio generico o PEC: azienda vuota', () => {
+    expect(extractContact(side('Mario Rossi\nmario.rossi@gmail.com'), null).company.value).toBe('');
+    expect(extractContact(side('Mario Rossi\nPEC: mario.rossi@pec.rossi.it'), null).company.value).toBe('');
+    expect(extractContact(side('Mario Rossi\nmario.rossi@legalmail.it'), null).company.value).toBe('');
   });
   it('domini generici e PEC non danno l\'insegna', () => {
     const r = extractContact({ text: '', confidence: 70, lines: [{ text: 'gmai', confidence: 30, height: 60 }, { text: 'mario.rossi@gmail.com', confidence: 90, height: 20 }] }, null);

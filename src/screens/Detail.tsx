@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { Nav } from '../App';
 import { ErrorBox, ExportStepsSheet, formatDate, Lightbox, Sheet, StoredImage } from '../components/common';
-import { IconCheck, IconChevronLeft, IconEdit, IconShare, IconTrash } from '../components/Icons';
+import { IconCheck, IconChevronLeft, IconCopy, IconEdit, IconShare, IconTrash } from '../components/Icons';
 import { deleteScan, getScan } from '../lib/db';
-import { toAppError, type AppError } from '../lib/errors';
-import type { ContactData, FieldKey, ScanRecord, Side } from '../lib/types';
+import { copyText, toAppError, type AppError } from '../lib/errors';
+import type { FieldKey, ScanRecord, Side } from '../lib/types';
 import { SHARE_STEPS, SHARE_SUCCESS, useExport } from '../lib/useExport';
-import { buildVCard, buildVCardFile, canExport, fullName, vcardFileName } from '../lib/vcard';
-import { vcardRouteUrl } from '../lib/vcard-route';
+import { canExport, fullName } from '../lib/vcard';
 
 const ROWS: Array<{ key: FieldKey; label: string }> = [
   { key: 'title', label: 'Ruolo' },
@@ -35,7 +34,7 @@ export function Detail({ nav, id }: { nav: Nav; id: string }) {
     void load();
   }, [id]);
 
-  const file = useMemo(() => (scan && canExport(scan.edited) ? buildVCardFile(scan.edited) : null), [scan]);
+  const exportable = Boolean(scan && canExport(scan.edited));
 
   if (error && !scan) {
     return (
@@ -102,8 +101,8 @@ export function Detail({ nav, id }: { nav: Nav; id: string }) {
         <button
           type="button"
           className="btn btn-primary btn-large btn-block"
-          disabled={!file}
-          onClick={() => file && exporter.run(file, id, async () => void (await load()))}
+          disabled={!exportable}
+          onClick={() => exportable && exporter.run(c, id, async () => void (await load()))}
         >
           <IconShare size={20} />
           {scan.lastExportedAt ? 'Esporta di nuovo' : 'Esporta nei Contatti'}
@@ -139,8 +138,7 @@ export function Detail({ nav, id }: { nav: Nav; id: string }) {
           </button>
         </Sheet>
       )}
-      {/* TEMPORANEO: rimuovere ExportTest dopo il test su iPhone */}
-      {file && <ExportTest contact={c} onFallback={() => exporter.run(file, id, async () => void (await load()))} />}
+      <OcrText scan={scan} />
 
       {zoom && <Lightbox scanId={id} side={zoom} onClose={() => setZoom(null)} />}
       {exporter.steps && <ExportStepsSheet title={SHARE_SUCCESS} steps={SHARE_STEPS} onClose={exporter.closeSteps} />}
@@ -154,87 +152,28 @@ export function Detail({ nav, id }: { nav: Nav; id: string }) {
   );
 }
 
-/* ======================================================================
- * TEMPORANEO — "Test esportazione": diagnostica del metodo diretto
- * (vCard servita dal service worker o come URL data:). RIMUOVERE QUESTA
- * SEZIONE (componente, uso in Detail, stili .diag) DOPO IL TEST SU IPHONE,
- * quando l'utente avrà indicato quale variante funziona.
- * ====================================================================== */
-type Variant = 'A' | 'B' | 'C' | 'D';
-const WHITE_WARNING = "Se l'app resta bianca, chiudila dal multitasking e riaprila: i dati sono salvati.";
-
-function ExportTest({ contact, onFallback }: { contact: ContactData; onFallback: () => void }) {
-  const [confirm, setConfirm] = useState<'B' | 'D' | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-  const vcard = buildVCard(contact);
-  const routeUrl = () => vcardRouteUrl(new URL(import.meta.env.BASE_URL, location.href).href, vcardFileName(contact), vcard);
-  const hasController = () => Boolean(navigator.serviceWorker?.controller);
-
-  // deve restare sincrono nel gestore del tocco (window.open, navigazioni)
-  const run = (v: Variant) => {
-    setNote(null);
-    if (v !== 'D' && !hasController()) {
-      setNote(`${v}: service worker non attivo, usata la condivisione del file.`);
-      onFallback();
-      return;
-    }
-    if (v === 'A') {
-      const f = document.createElement('iframe');
-      f.style.display = 'none';
-      f.setAttribute('aria-hidden', 'true');
-      f.src = routeUrl();
-      document.body.appendChild(f);
-      setTimeout(() => f.remove(), 60_000);
-      setNote('A: iframe creato.');
-    } else if (v === 'B') {
-      location.assign(routeUrl());
-    } else if (v === 'C') {
-      const w = window.open(routeUrl(), '_blank');
-      setNote(w ? 'C: finestra aperta.' : 'C: window.open ha restituito null (bloccato).');
-    } else {
-      location.assign(`data:text/vcard;charset=utf-8,${encodeURIComponent(vcard)}`);
-    }
-  };
-
+/** Testo OCR grezzo salvato (fronte e retro): per diagnosticare i problemi di lettura. */
+function OcrText({ scan }: { scan: ScanRecord }) {
+  const [copied, setCopied] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const parts = ([
+    ['Fronte', scan.ocr.front?.text ?? ''],
+    ['Retro', scan.ocr.back?.text ?? ''],
+  ] as Array<[string, string]>).filter(([, t]) => t.trim());
+  const all = parts.map(([l, t]) => `${l}:\n${t.trim()}`).join('\n\n');
   return (
-    <section className="card diag" aria-labelledby="diag-title" data-testid="export-test">
-      <h2 id="diag-title">Test esportazione (temporaneo)</h2>
-      <p className="muted small">Prova ogni variante e annota cosa succede.</p>
-      <button type="button" className="btn btn-secondary btn-block" onClick={() => run('A')}>
-        A · iframe nascosto
-      </button>
-      <button type="button" className="btn btn-secondary btn-block" onClick={() => setConfirm('B')}>
-        B · stessa finestra
-      </button>
-      <button type="button" className="btn btn-secondary btn-block" onClick={() => run('C')}>
-        C · nuova finestra
-      </button>
-      <button type="button" className="btn btn-secondary btn-block" onClick={() => setConfirm('D')}>
-        D · URL data:
-      </button>
-      {note && (
-        <p className="muted small" role="status">
-          {note}
-        </p>
-      )}
-      {confirm && (
-        <Sheet title={`Test ${confirm}`} message={WHITE_WARNING} onClose={() => setConfirm(null)}>
-          <button
-            type="button"
-            className="btn btn-primary btn-block"
-            onClick={() => {
-              const v = confirm;
-              setConfirm(null);
-              run(v);
-            }}
-          >
-            Continua
+    <details className="card ocr-text" data-testid="ocr-text">
+      <summary>Testo letto</summary>
+      {parts.length === 0 ? (
+        <p className="muted small">Nessun testo letto salvato.</p>
+      ) : (
+        <>
+          <pre>{all}</pre>
+          <button type="button" className="btn btn-secondary btn-small" onClick={() => void copyText(all).then((ok) => setCopied(ok ? 'ok' : 'fail'))}>
+            {copied === 'ok' ? <IconCheck size={18} /> : <IconCopy size={18} />}
+            {copied === 'ok' ? 'Copiato' : copied === 'fail' ? 'Copia non riuscita' : 'Copia'}
           </button>
-          <button type="button" className="btn btn-secondary btn-block" onClick={() => setConfirm(null)}>
-            Annulla
-          </button>
-        </Sheet>
+        </>
       )}
-    </section>
+    </details>
   );
 }

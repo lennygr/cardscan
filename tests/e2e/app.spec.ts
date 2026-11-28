@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { cardsDir, expect, scanCard, SHARE_MOCK, shot, startPreview, stopPreview, test } from './fixtures';
+import { cardsDir, expect, makeCards, scanCard, SHARE_MOCK, shot, startPreview, stopPreview, test } from './fixtures';
 
 test('apertura, stato vuoto e navigazione', async ({ app: page }, info) => {
   await expect(page.getByText('I tuoi contatti, senza digitare.')).toBeVisible();
@@ -20,7 +20,8 @@ test('flusso completo: fronte+retro, OCR, modifica, vCard, persistenza, ricerca,
   await expect(page.locator('#f-lastName')).toHaveValue('Rossi');
   await expect(page.locator('#f-mobile')).toHaveValue('+393331234567');
   await expect(page.locator('#f-city')).toHaveValue('Milano');
-  await expect(page.locator('#f-notes')).toHaveValue(/P\.IVA: 01234567890/);
+  // P.IVA del biglietto sintetico con controllo non valido: riga com'è, da verificare
+  await expect(page.locator('#f-notes')).toHaveValue(/P\.IVA 01234567890/);
   await shot(page, 'revisione', info.project.name);
 
   // modifica
@@ -51,7 +52,29 @@ test('flusso completo: fronte+retro, OCR, modifica, vCard, persistenza, ricerca,
   await page.getByRole('button', { name: 'Fine' }).click();
   await expect(page.getByRole('heading', { name: 'Mario Rossi' })).toBeVisible();
   await expect(page.getByTestId('export-state')).toHaveText(/^Esportato il /);
-  await expect(page.getByRole('heading', { name: 'Test esportazione (temporaneo)' })).toBeVisible();
+  // sezione di diagnostica temporanea rimossa
+  for (const v of ['A · iframe nascosto', 'B · stessa finestra', 'C · nuova finestra', 'D · URL data:']) {
+    await expect(page.getByRole('button', { name: v })).toHaveCount(0);
+  }
+  await expect(page.getByText('Test esportazione (temporaneo)')).toHaveCount(0);
+  // "Testo letto": chiusa per impostazione predefinita, mostra e copia il testo OCR salvato
+  const ocrText = page.getByTestId('ocr-text');
+  await expect(ocrText).not.toHaveAttribute('open', /.*/);
+  await expect(ocrText.locator('pre')).toBeHidden();
+  await ocrText.getByText('Testo letto').click();
+  await expect(ocrText.locator('pre')).toContainText('Fronte:');
+  await expect(ocrText.locator('pre')).toContainText('Retro:');
+  await expect(ocrText.locator('pre')).toContainText(/acmeimpianti/);
+  await page.evaluate(() => {
+    const w = window as unknown as { __copied: string[] };
+    w.__copied = [];
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (t: string) => void w.__copied.push(t) } });
+  });
+  await ocrText.getByRole('button', { name: 'Copia' }).click();
+  await expect(ocrText.getByRole('button', { name: 'Copiato' })).toBeVisible();
+  const copied = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+  expect(copied).toHaveLength(1);
+  expect(copied[0]).toBe(await ocrText.locator('pre').textContent());
   await shot(page, 'dettaglio', info.project.name);
 
   // persistenza dopo il ricaricamento
@@ -223,4 +246,44 @@ test('service worker attivo, ricaricamento e OCR offline (server spento)', async
     text: vcard,
   });
   expect(requests.filter((u) => !u.startsWith(`http://localhost:${port}/`) && !u.startsWith('blob:') && !u.startsWith('data:'))).toEqual([]);
+});
+
+test('service worker attivo: "Esporta nei Contatti" apre la vCard in un solo iframe nascosto', async ({ page }, info) => {
+  await makeCards();
+  const port = 4220 + info.config.projects.findIndex((p) => p.name === info.project.name);
+  const server = await startPreview(port);
+  try {
+    await page.addInitScript(SHARE_MOCK);
+    await page.goto(`http://localhost:${port}/cardscan/`);
+    await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller), { timeout: 30_000 }).toBe(true);
+    await scanCard(page, 'deluca-front.png', null);
+    await expect(page.locator('#f-lastName')).toHaveValue('De Luca');
+    const exportBtn = page.getByRole('button', { name: 'Esporta nei Contatti' });
+    await exportBtn.click();
+    await expect(page.getByText('Nella scheda del contatto tocca Condividi, poi Contatti.')).toBeVisible();
+    await exportBtn.click(); // secondo tocco: gli iframe non si accumulano
+    const frames = page.locator('iframe');
+    await expect(frames).toHaveCount(1);
+    const src = (await frames.first().getAttribute('src'))!;
+    expect(src.startsWith(`http://localhost:${port}/cardscan/vcard/Giovanni%20De%20Luca.vcf?d=`)).toBe(true);
+    expect(await frames.first().getAttribute('aria-hidden')).toBe('true');
+    await expect(frames.first()).toBeHidden();
+    const res = await page.evaluate(async (u) => {
+      const r = await fetch(u);
+      return { status: r.status, type: r.headers.get('Content-Type'), text: await r.text() };
+    }, src);
+    expect(res.status).toBe(200);
+    expect(res.type).toBe('text/vcard; charset=utf-8');
+    expect(res.text.startsWith('BEGIN:VCARD\r\nVERSION:3.0\r\nN:De Luca;Giovanni;;;\r\nFN:Giovanni De Luca\r\n')).toBe(true);
+    expect(res.text.endsWith('END:VCARD\r\n')).toBe(true);
+    // nessuna condivisione di file né foglio "Salva su File" nel percorso principale
+    expect(await page.evaluate(() => (window as unknown as { __shared: File[] }).__shared.length)).toBe(0);
+    await expect(page.getByRole('dialog', { name: 'Condivisione completata' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Fine' }).click();
+    await expect(page.getByTestId('export-state')).toHaveText(/^Esportato il /);
+  } finally {
+    await stopPreview(server);
+  }
 });
