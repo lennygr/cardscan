@@ -148,11 +148,19 @@ const NOT_PHONE_LABEL =
   /(p\.?\s?iva|partita\s+iva|c\.?\s?f\.?|cod(?:ice)?\.?\s*fisc(?:ale)?|vat|r\.?e\.?a\.?|cap\.?\s*soc(?:iale)?|c\.?c\.?i\.?a\.?a\.?|ust-?id|iban|siret|reg\.?|n\.?\s*iscr)[\s.:n°]*$/i;
 
 /* Dati fiscali: etichette, comprese le varianti prodotte dall'OCR ("C.F.ePI", "C.F.ePl", "CEePl"). */
-const FISCAL_COMBINED = /(?<![\p{L}])c\.?\s?[fe]\.?\s*(?:e|ed|\/|-|&)?\s*p\.?\s?(?:iva|[il1]\.?(?:\s?va)?)(?![\p{L}])/iu;
-const FISCAL_PIVA = /(?<![\p{L}])(?:p\.?\s?iva|partita\s+iva|p\.\s?i\.|pi(?=[\s.:]*(?:it)?\s*\d{11})|vat(?:\s*(?:no|number|id|reg)\.?)?)(?![\p{L}])/iu;
+const FISCAL_COMBINED = /(?<![\p{L}])c\.?\s?[fe]\.?\s*(?:e|ed|\/|-|&)?\s*p\.?\s?(?:[il1|]va|[il1|]\.?(?:\s?va)?)(?![\p{L}])/iu;
+const FISCAL_PIVA = /(?<![\p{L}])(?:p\.?\s?[il1|]va|partita\s+iva|p\.\s?[il1|]\.|pi(?=[\s.:]*(?:it)?\s*\d{11})|vat(?:\s*(?:no|number|id|reg)\.?)?)(?![\p{L}])/iu;
 const FISCAL_CF = /(?<![\p{L}])(?:c\.\s?f\.?|cf(?=[\s.:]|$)|cod(?:ice)?\.?\s*fisc(?:ale)?\.?)(?![\p{L}])/iu;
 /** Numero fiscale italiano: P.IVA (11 cifre, eventuale prefisso IT) o codice fiscale personale (16 caratteri). */
 const FISCAL_NUMBER = /(?<![A-Z0-9])(IT)?\s?(\d{11}|[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z])(?![A-Z0-9])/i;
+
+/**
+ * Confusioni OCR tipiche nelle righe fiscali: O al posto di 0 dentro le sequenze di cifre,
+ * 1, l o | al posto di I nel prefisso paese ("1T", "lT" → "IT").
+ */
+export function fixFiscalOcr(text: string): string {
+  return text.replace(/(?<=\d[oO]*)[oO](?=[oO]*\d)/g, '0').replace(/(?<![\p{L}\d])[1l|]T(?=\s?\d)/gu, 'IT');
+}
 
 /** Controllo di validità della Partita IVA italiana (cifra di controllo, algoritmo di Luhn). */
 export function isValidPartitaIva(s: string): boolean {
@@ -357,6 +365,25 @@ function domainLabel(host: string): string {
   if (parts.length > 1 && ['co', 'com'].includes(parts[parts.length - 1] ?? '')) parts.pop();
   return (parts.pop() ?? '').replace(/[^a-z0-9]/g, '');
 }
+
+/** Etichetta del dominio con trattini e underscore ("rossi-impianti"). */
+function domainRawLabel(host: string): string {
+  const parts = host.toLowerCase().replace(/^www\./, '').split('.');
+  parts.pop();
+  if (parts.length > 1 && ['co', 'com'].includes(parts[parts.length - 1] ?? '')) parts.pop();
+  return (parts.pop() ?? '').replace(/[^a-z0-9_-]/g, '');
+}
+
+/** "rossi-impianti" → "Rossi Impianti", "mondobimbi" → "Mondobimbi". */
+export function companyFromLabel(label: string): string {
+  return label
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+const PEC_DOMAIN = /pec\.|legalmail/i;
 
 const GENERIC_DOMAINS = new Set(['gmail', 'yahoo', 'hotmail', 'outlook', 'libero', 'virgilio', 'alice', 'tiscali', 'icloud', 'me', 'live', 'fastwebnet', 'tin', 'email', 'pec', 'legalmail', 'aruba', 'gmx', 'web', 'protonmail']);
 
@@ -692,14 +719,22 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
   };
 
   /* --- dati fiscali: etichetta e numero, anche su due righe --- */
+  let notesUncertain = false;
   for (const seg of segs) {
     if (seg.used) continue;
-    const label = findFiscalLabel(seg.text);
+    const fixed = fixFiscalOcr(seg.text);
+    const label = findFiscalLabel(fixed);
     if (!label) continue;
-    const after = seg.text.slice(label.end);
+    const after = fixed.slice(label.end);
     const num = FISCAL_NUMBER.exec(after);
     if (num) {
       seg.used = true;
+      if (/^\d{11}$/.test(num[2]!) && !isValidPartitaIva(num[2]!)) {
+        // controllo fallito: riga com'è, nelle Note, da verificare (mai telefono)
+        notes.push(seg.text);
+        notesUncertain = true;
+        continue;
+      }
       notes.push(`${FISCAL_LABEL[label.kind]}: ${num[1] ? 'IT' : ''}${num[2]!.toUpperCase()}`);
       const rest = residual(after.slice(num.index + num[0].length));
       // eventuale seconda etichetta sulla stessa riga ("P.IVA … C.F. …")
@@ -709,18 +744,25 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     // etichetta senza numero: il numero può stare sulla riga successiva
     const next = segs.find((x) => !x.used && x.index === seg.index + 1);
     const prefixIT = /(?<![A-Z])IT\s*$/i.test(after.trim()) || /^[\s.:]*IT[\s.:]*$/i.test(after);
-    if (next && /^(?:IT)?[\s.\d]{6,}$/i.test(next.text.trim())) {
+    const nextText = next ? fixFiscalOcr(next.text) : '';
+    if (next && /^(?:IT)?[\s.\d]{6,}$/i.test(nextText.trim())) {
       seg.used = true;
       next.used = true;
-      const n = FISCAL_NUMBER.exec(next.text.replace(/[\s.]/g, ''));
+      const n = FISCAL_NUMBER.exec(nextText.replace(/[\s.]/g, ''));
       const it = prefixIT || Boolean(n?.[1]);
-      notes.push(`${FISCAL_LABEL[label.kind]}: ${it ? 'IT' : ''}${n ? n[2]! : digitsOf(next.text)}`);
+      if (!n || (/^\d{11}$/.test(n[2]!) && !isValidPartitaIva(n[2]!))) {
+        notes.push(seg.text, next.text);
+        notesUncertain = true;
+        continue;
+      }
+      notes.push(`${FISCAL_LABEL[label.kind]}: ${it ? 'IT' : ''}${n[2]!}`);
       continue;
     }
     if (/\d{6,}/.test(after.replace(/[\s.]/g, ''))) {
-      // numero non nel formato atteso: riga com'è, nelle Note (mai telefono)
+      // numero non nel formato atteso: riga com'è, nelle Note, da verificare (mai telefono)
       seg.used = true;
       notes.push(seg.text);
+      notesUncertain = true;
     }
   }
   // numero con prefisso IT o 11 cifre con controllo P.IVA valido e senza etichetta telefonica
@@ -879,9 +921,16 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
   /* --- azienda, persona, ruolo --- */
   const emailLocal = out.email.value ? out.email.value.split('@')[0]! : null;
   const domains = new Set<string>();
-  for (const v of [out.email.value.split('@')[1] ?? '', out.website.value.replace(/^https?:\/\//i, '').split('/')[0] ?? '']) {
+  /** Etichette con trattini, per chiave: per il formato dell'azienda. */
+  const rawLabels = new Map<string, string>();
+  const emailHost = out.email.value.split('@')[1] ?? '';
+  const siteHost = out.website.value.replace(/^https?:\/\//i, '').split('/')[0] ?? '';
+  for (const v of [emailHost, siteHost]) {
     const d = domainLabel(v);
-    if (d.length >= 3 && !GENERIC_DOMAINS.has(d) && !/(^|\.)pec\.|legalmail/i.test(v)) domains.add(d);
+    if (d.length >= 3 && !GENERIC_DOMAINS.has(d) && !PEC_DOMAIN.test(v)) {
+      domains.add(d);
+      if (!rawLabels.has(d)) rawLabels.set(d, domainRawLabel(v));
+    }
   }
   // una riga che inizia con "di " non è mai l'azienda da sola
   const free = () => segs.filter((s) => !s.used);
@@ -936,7 +985,7 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
       const noiseHits = noise.filter((n) => confirmsDomain(n.text, d));
       if (segHits.length + noiseHits.length === 0) continue;
       for (const h of segHits) h.used = true; // le righe di conferma non vanno nelle Note
-      companyFromDomain = d.charAt(0).toUpperCase() + d.slice(1);
+      companyFromDomain = companyFromLabel(rawLabels.get(d) ?? d);
       set('company', companyFromDomain, (segHits[0] ?? noiseHits[0])!.text, true);
       break;
     }
@@ -955,6 +1004,18 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
   if (company) {
     company.used = true;
     set('company', company.text, company.origin, companyUncertain);
+  }
+  if (!out.company.value) {
+    // ultima risorsa (richiesta dell'utente): etichetta del dominio del sito, poi dell'email; sempre da verificare
+    for (const [host, origin] of [
+      [siteHost, out.website.source],
+      [emailHost, out.email.source],
+    ] as const) {
+      const d = domainLabel(host);
+      if (d.length < 3 || GENERIC_DOMAINS.has(d) || PEC_DOMAIN.test(host)) continue;
+      set('company', companyFromLabel(domainRawLabel(host)), origin, true);
+      break;
+    }
   }
 
   // ruolo: la riga con parola chiave più vicina al nome
@@ -977,6 +1038,6 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     s.used = true;
   }
   const allNotes = [...phoneNotes, ...notes];
-  if (allNotes.length > 0) set('notes', allNotes.join('\n'), null);
+  if (allNotes.length > 0) set('notes', allNotes.join('\n'), null, notesUncertain);
   return out;
 }
