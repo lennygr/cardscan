@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type HTMLInputTypeAttribute } from 'react';
 import type { Nav } from '../App';
-import { ErrorBox, formatDate, Lightbox, StoredImage } from '../components/common';
+import { ErrorBox, ExportStepsSheet, formatDate, Lightbox, StoredImage } from '../components/common';
 import { IconAlert, IconCheck, IconShare } from '../components/Icons';
 import { getScan, updateScan } from '../lib/db';
 import { toAppError, type AppError } from '../lib/errors';
-import { useExport } from '../lib/useExport';
+import { SHARE_STEPS, SHARE_SUCCESS, useExport } from '../lib/useExport';
 import type { ContactData, FieldKey, ScanRecord, Side } from '../lib/types';
 import { buildVCardFile, canExport } from '../lib/vcard';
 
@@ -171,6 +171,7 @@ export function Review({ nav, id }: { nav: Nav; id: string }) {
           Fine
         </button>
       </header>
+      <p className="muted small center review-tip">Per un campo mancante puoi usare anche la scansione del testo di iOS dal menu del campo.</p>
 
       <div className="thumbs">
         <StoredImage scanId={id} side="front" alt="Fronte" className="thumb-img" onClick={() => setZoom('front')} />
@@ -252,6 +253,7 @@ export function Review({ nav, id }: { nav: Nav; id: string }) {
       </div>
 
       {zoom && <Lightbox scanId={id} side={zoom} onClose={() => setZoom(null)} />}
+      {exporter.steps && <ExportStepsSheet title={SHARE_SUCCESS} steps={SHARE_STEPS} onClose={exporter.closeSteps} />}
       {exporter.message && (
         <div className="toast" role="status">
           <IconCheck size={20} />

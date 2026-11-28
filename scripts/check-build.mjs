@@ -32,6 +32,9 @@ for (const f of textFiles) {
 const sw = readFileSync(join(dist, 'sw.js'), 'utf8');
 const ocrFiles = files.filter((f) => f.includes('/tesseract/')).map((f) => relative(dist, f));
 for (const f of ocrFiles) if (!sw.includes(`"${f}"`)) errors.push(`File OCR assente dal precache: ${f}`);
+// route vCard nel service worker, esclusa dal fallback di navigazione
+if (!sw.includes('denylist:[/\\/vcard\\//]')) errors.push('sw.js: route vcard non esclusa dal fallback di navigazione');
+if (!sw.includes('text/vcard; charset=utf-8')) errors.push('sw.js: gestore della route vcard assente');
 const precached = [...sw.matchAll(/url:"([^"]+)"/g)].map((m) => m[1]);
 const total = precached.reduce((s, u) => s + statSync(join(dist, u)).size, 0);
 

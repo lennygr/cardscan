@@ -1,5 +1,7 @@
 import { createWorker, OEM, type LoggerMessage, type Worker } from 'tesseract.js';
-import { LOW_CONFIDENCE, OCR_LANGS, OCR_PARAMS, resultScore, SIDE_TIMEOUT_MS, toSideResult } from './ocr-config';
+import { openOcrSource } from './image';
+import { OCR_LANGS, OCR_PARAMS, SIDE_TIMEOUT_MS, toSideResult } from './ocr-config';
+import { recognizeSource, type Stage } from './ocr-pipeline';
 import type { OcrSideResult, Side } from './types';
 
 export type OcrPhase = 'init' | Side;
@@ -35,6 +37,8 @@ export class OcrEngine {
   private initPromise: Promise<Worker> | null = null;
   private phase: OcrPhase = 'init';
   private rotating = false;
+  /** Passaggio corrente (0, 1, 2) sui 3 della pipeline: la barra avanza su tutti. */
+  private stageIndex = 0;
   private cancelReject: ((e: OcrError) => void) | null = null;
   private onProgress: (p: OcrProgress) => void = () => undefined;
 
@@ -48,7 +52,7 @@ export class OcrEngine {
 
   private logger = (m: LoggerMessage): void => {
     if (m.status === 'recognizing text') {
-      if (this.phase !== 'init') this.emit(m.progress);
+      if (this.phase !== 'init') this.emit(this.rotating ? m.progress : (this.stageIndex + m.progress) / 3);
     } else if (this.phase === 'init') {
       // caricamento core → lingua → inizializzazione
       const steps: Record<string, number> = {
@@ -90,34 +94,36 @@ export class OcrEngine {
     return this.initPromise;
   }
 
-  private async recognizeOnce(image: Blob, rotate: number): Promise<OcrSideResult> {
+  private async recognizeOnce(image: Uint8Array, stage: Stage): Promise<OcrSideResult> {
     const w = await this.init();
-    const { data } = await w.recognize(image, rotate ? { rotateRadians: rotate } : {}, { text: true, blocks: true });
+    this.stageIndex = stage === 'L' ? 1 : stage === 'M' ? 2 : 0;
+    const { data } = await w.recognize(image as never, {}, { text: true, blocks: true });
     return toSideResult(data as never);
   }
 
   /**
-   * Riconosce una facciata. Se la confidenza è bassa riprova ruotando di 90° e 270°
-   * (biglietti verticali) e tiene il risultato migliore. Timeout complessivo per facciata.
+   * Riconosce una facciata con la pipeline (passaggio veloce → ritaglio sul testo → varianti L e M).
+   * Se la confidenza del primo passaggio è bassa riprova ruotando di 90° e 270° (biglietti verticali).
+   * Timeout complessivo per facciata.
    */
   recognize(image: Blob, side: Side): Promise<OcrSideResult> {
     const work = (async () => {
       await this.init();
       this.phase = side;
       this.rotating = false;
+      this.stageIndex = 0;
       this.emit(0);
-      let best = await this.recognizeOnce(image, 0);
-      if (best.confidence < LOW_CONFIDENCE) {
-        this.rotating = true;
-        for (const r of [Math.PI / 2, (3 * Math.PI) / 2]) {
+      const src = await openOcrSource(image);
+      try {
+        const { result } = await recognizeSource(src, (img, stage) => this.recognizeOnce(img, stage), (r) => {
+          this.rotating = r;
           this.emit(0);
-          const alt = await this.recognizeOnce(image, r);
-          if (resultScore(alt) > resultScore(best)) best = alt;
-        }
-        this.rotating = false;
+        });
+        this.emit(1);
+        return result;
+      } finally {
+        src.release();
       }
-      this.emit(1);
-      return best;
     })();
     return new Promise<OcrSideResult>((resolve, reject) => {
       const timer = setTimeout(() => {

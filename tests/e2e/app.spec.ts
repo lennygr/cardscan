@@ -20,7 +20,7 @@ test('flusso completo: fronte+retro, OCR, modifica, vCard, persistenza, ricerca,
   await expect(page.locator('#f-lastName')).toHaveValue('Rossi');
   await expect(page.locator('#f-mobile')).toHaveValue('+393331234567');
   await expect(page.locator('#f-city')).toHaveValue('Milano');
-  await expect(page.locator('#f-notes')).toHaveValue(/P\.IVA 01234567890/);
+  await expect(page.locator('#f-notes')).toHaveValue(/P\.IVA: 01234567890/);
   await shot(page, 'revisione', info.project.name);
 
   // modifica
@@ -31,7 +31,10 @@ test('flusso completo: fronte+retro, OCR, modifica, vCard, persistenza, ricerca,
 
   // esportazione: File condiviso intercettato
   await page.getByRole('button', { name: 'Esporta nei Contatti' }).click();
-  await expect(page.getByText("Condivisione completata — completa il salvataggio nell'interfaccia di iOS")).toBeVisible();
+  const steps = page.getByRole('dialog', { name: 'Condivisione completata' });
+  await expect(steps).toContainText("Se hai scelto Salva su File: apri l'app File, tocca il file, poi Condividi → Contatti → Crea nuovo contatto.");
+  await steps.getByRole('button', { name: 'OK' }).click();
+  await expect(steps).toHaveCount(0);
   const shared = await page.evaluate(async () => {
     const f = (window as unknown as { __shared: File[] }).__shared[0]!;
     return { name: f.name, type: f.type, text: await f.text() };
@@ -48,6 +51,7 @@ test('flusso completo: fronte+retro, OCR, modifica, vCard, persistenza, ricerca,
   await page.getByRole('button', { name: 'Fine' }).click();
   await expect(page.getByRole('heading', { name: 'Mario Rossi' })).toBeVisible();
   await expect(page.getByTestId('export-state')).toHaveText(/^Esportato il /);
+  await expect(page.getByRole('heading', { name: 'Test esportazione (temporaneo)' })).toBeVisible();
   await shot(page, 'dettaglio', info.project.name);
 
   // persistenza dopo il ricaricamento
@@ -204,5 +208,19 @@ test('service worker attivo, ricaricamento e OCR offline (server spento)', async
   await scanCard(page, 'rossi-front.png', null);
   await expect(page.locator('#f-email')).toHaveValue('mario.rossi@acmeimpianti.it');
   await shot(page, 'offline-revisione', info.project.name);
+  // route vCard del service worker, offline: risposta generata dal parametro d
+  const vcard = 'BEGIN:VCARD\r\nVERSION:3.0\r\nN:Rossi;Niccolò;;;\r\nFN:Niccolò Rossi\r\nEND:VCARD\r\n';
+  const res = await page.evaluate(async (text) => {
+    const bytes = new TextEncoder().encode(text);
+    const d = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const r = await fetch(`/cardscan/vcard/${encodeURIComponent('Niccolò Rossi.vcf')}?d=${d}`);
+    return { status: r.status, type: r.headers.get('Content-Type'), disp: r.headers.get('Content-Disposition'), text: await r.text() };
+  }, vcard);
+  expect(res).toEqual({
+    status: 200,
+    type: 'text/vcard; charset=utf-8',
+    disp: `inline; filename="Niccolo Rossi.vcf"; filename*=UTF-8''Niccol%C3%B2%20Rossi.vcf`,
+    text: vcard,
+  });
   expect(requests.filter((u) => !u.startsWith(`http://localhost:${port}/`) && !u.startsWith('blob:') && !u.startsWith('data:'))).toEqual([]);
 });
