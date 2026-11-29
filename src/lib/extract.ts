@@ -1184,7 +1184,9 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     const CAP = "\\p{Lu}[\\p{L}'’.-]*";
     const ampMid = new RegExp(`^${CAP}(?:\\s+${CAP})*\\s+(?:&|[aA][nN][dD]|[eE])\\s+${CAP}(?:\\s+${CAP})*$`, 'u');
     const ampEnd = new RegExp(`^${CAP}(?:\\s+${CAP})*\\s*(?:&|[aA][nN][dD])$`, 'u');
-    const cand = freeCompany().find((s) => !/\d/.test(s.text) && !ROLE_RE.test(s.text) && (ampMid.test(s.text) || ampEnd.test(s.text)));
+    const cand = freeCompany()
+      .filter((s) => !/\d/.test(s.text) && !ROLE_RE.test(s.text) && (ampMid.test(s.text) || ampEnd.test(s.text)))
+      .sort((a, b) => a.index - b.index)[0];
     if (cand) {
       cand.used = true;
       ampCompany = true;
@@ -1207,6 +1209,9 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
           lastIndex = Math.max(lastIndex, next.index);
         } else uncertain = true; // parte mancante: non inventarla
       }
+      // maiuscoletto: "Pierce & PIERCE" → "Pierce & Pierce" (solo se la stessa parola compare anche in forma normale)
+      const plainWords = new Set(text.split(' ').filter((w) => w !== w.toUpperCase()).map((w) => w.toLowerCase()));
+      text = text.split(' ').map((w) => (w.length > 1 && w === w.toUpperCase() && plainWords.has(w.toLowerCase()) ? capitalizeWord(w) : w)).join(' ');
       set('company', text, cand.origin, uncertain);
       // riga descrittiva subito sotto (es. "Mergers and Acquisitions"): nelle Note, in Title Case
       const desc = freeCompany().find((s) => s.index === lastIndex + 1 && !/\d|@/.test(s.text) && s.text.split(' ').some((w) => COMPANY_WORDS.has(wordKey(w))) && !hasFirstName(s.text));

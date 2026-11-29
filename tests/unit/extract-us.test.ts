@@ -15,17 +15,14 @@ function lines(rows: Array<{ text: string; height: number }>, withBoxes: boolean
   return { text: out.map((l) => l.text).join('\n'), confidence: 85, lines: out };
 }
 
-// Biglietto americano in maiuscoletto (dati anonimizzati: Robert HALLORAN, Hale & ...).
-// Il testo grezzo della sezione "Testo letto" non era disponibile: righe ricostruite dal risultato errato osservato
-// (Note "Pierce &", "358 ExcHANGE PrAce, New York, N.Y.", "TELEX", "Tel: 100099", "Tel: 10 4534"; telefono "212 5556342").
+// Biglietto americano in maiuscoletto: testo grezzo della sezione "Testo letto" (iPhone), anonimizzato
+// (Patrick → Robert, BATEMAN → HALLORAN, Pierce → Hale); maiuscole, artefatti OCR, spazi e numeri invariati.
 const US_CARD = [
-  { text: '212 5556342', height: 16 },
-  { text: 'Hale &', height: 22 },
+  { text: '212 5556342                                                     Hale & HALE', height: 16 },
   { text: 'MERGERS AND ACQUISITIONS', height: 14 },
   { text: 'Robert HALLORAN', height: 22 },
   { text: 'Vice PRESIDENT', height: 14 },
-  { text: '358 ExcHANGE PrAce, New York, N.Y. 100099 fax 212 555 6390', height: 12 },
-  { text: 'TELEX 10 4534', height: 12 },
+  { text: '358 ExcHANGE PrAce, New York, N.Y. 100099 Fax 212 555 6390 TELEX 10 4534', height: 12 },
 ];
 
 describe('regressione: biglietto americano in maiuscoletto (anonimizzato)', () => {
@@ -35,7 +32,7 @@ describe('regressione: biglietto americano in maiuscoletto (anonimizzato)', () =
       expect(r.firstName).toMatchObject({ value: 'Robert', uncertain: false });
       expect(r.lastName).toMatchObject({ value: 'Halloran', uncertain: false });
       expect(r.title.value).toBe('Vice President');
-      expect(r.company).toMatchObject({ value: 'Hale &', uncertain: true });
+      expect(r.company).toMatchObject({ value: 'Hale & Hale', uncertain: false });
       expect(r.phone.value).toBe('+12125556342');
       expect(r.mobile.value).toBe('');
       expect(r.street).toMatchObject({ value: '358 Exchange Place', uncertain: true });
@@ -48,8 +45,15 @@ describe('regressione: biglietto americano in maiuscoletto (anonimizzato)', () =
     });
   }
 
+  it('OCR troncato a "Hale &": azienda incerta, parte mancante non inventata', () => {
+    const rows = [{ text: '212 5556342', height: 16 }, { text: 'Hale &', height: 22 }, ...US_CARD.slice(1)];
+    const r = extractContact(lines(rows, false), null);
+    expect(r.company).toMatchObject({ value: 'Hale &', uncertain: true });
+    expect(r.notes.value.split('\n').sort()).toEqual(['Fax: +12125556390', 'Mergers and Acquisitions', 'Telex: 10 4534']);
+  });
+
   it('azienda completa se la seconda parte è sulla riga sotto', () => {
-    const rows = [...US_CARD.slice(0, 2), { text: 'Morrow', height: 22 }, ...US_CARD.slice(2)];
+    const rows = [{ text: '212 5556342', height: 16 }, { text: 'Hale &', height: 22 }, { text: 'Morrow', height: 22 }, ...US_CARD.slice(1)];
     const r = extractContact(lines(rows, false), null);
     expect(r.company).toMatchObject({ value: 'Hale & Morrow', uncertain: false });
     expect(r.notes.value).toContain('Mergers and Acquisitions');
