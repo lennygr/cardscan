@@ -333,7 +333,8 @@ interface NoiseLine {
 function collectSegments(front: OcrSideResult | null, back: OcrSideResult | null): { segs: Seg[]; noise: NoiseLine[] } {
   const segs: Seg[] = [];
   const noise: NoiseLine[] = [];
-  const seen = new Set<string>();
+  /** Chiave alfanumerica → lato in cui è comparsa. */
+  const seen = new Map<string, OcrSideResult>();
   let index = 0;
   for (const side of [front, back]) {
     if (!side) continue;
@@ -348,8 +349,11 @@ function collectSegments(front: OcrSideResult | null, back: OcrSideResult | null
       }
       if (!hasMeaning(origin)) continue;
       const key = alnumKey(origin);
-      if (seen.has(key)) continue; // biglietti bilingue / righe ripetute fronte-retro
-      seen.add(key);
+      // scarta solo righe ripetute tra fronte e retro o righe identiche lunghe (≥ 8 caratteri alfanumerici),
+      // mai frammenti brevi dello stesso lato ("Pierce &" / "PIERCE")
+      const prev = seen.get(key);
+      if (prev && (prev !== side || key.length >= 8)) continue;
+      if (!prev) seen.set(key, side);
       const parts = origin.split(/\s+[|•·]\s+|\s{3,}/).map(cleanLine).filter(hasMeaning);
       for (const text of parts) segs.push({ text, origin, index, height: line.height, bbox: line.bbox, used: false });
       index += 1;
