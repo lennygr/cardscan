@@ -1,7 +1,8 @@
-import { parsePhoneNumberFromString } from 'libphonenumber-js/max';
+import { parsePhoneNumberFromString, type CountryCode } from 'libphonenumber-js/max';
+import FIRST_NAMES_LIST from './first-names.json';
 import { alnumKey, normalizeText } from './normalize';
 import { cleanOcrLine } from './ocr-clean';
-import { emptyExtracted, type Extracted, type FieldKey, type OcrSideResult } from './types';
+import { emptyExtracted, type BBox, type Extracted, type FieldKey, type OcrSideResult } from './types';
 
 /* ------------------------------------------------------------------ */
 /* Dati di riferimento                                                 */
@@ -55,6 +56,33 @@ const COUNTRIES: Record<string, string> = {
   greece: 'Greece',
   grecia: 'Grecia',
 };
+
+/** Regione telefonica (ISO) per i paesi riconosciuti, per chiave normalizzata. */
+const COUNTRY_REGION: Record<string, CountryCode> = {
+  italia: 'IT', italy: 'IT', germany: 'DE', germania: 'DE', deutschland: 'DE', france: 'FR', francia: 'FR',
+  spain: 'ES', spagna: 'ES', espana: 'ES', switzerland: 'CH', svizzera: 'CH', schweiz: 'CH', suisse: 'CH',
+  austria: 'AT', osterreich: 'AT', 'united kingdom': 'GB', uk: 'GB', 'regno unito': 'GB', england: 'GB',
+  usa: 'US', 'united states': 'US', 'stati uniti': 'US', netherlands: 'NL', 'paesi bassi': 'NL', olanda: 'NL',
+  belgium: 'BE', belgio: 'BE', portugal: 'PT', portogallo: 'PT', 'san marino': 'SM', slovenia: 'SI',
+  croatia: 'HR', croazia: 'HR', poland: 'PL', polonia: 'PL', ireland: 'IE', irlanda: 'IE', greece: 'GR', grecia: 'GR',
+};
+
+const US_STATES = new Set(
+  'AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY'.split(' '),
+);
+
+/** Nomi di battesimo comuni (minuscolo, senza accenti): pacchetto npm "human-names" (MIT) + nomi italiani. */
+const FIRST_NAMES = new Set<string>(FIRST_NAMES_LIST as string[]);
+
+/** Congiunzioni: mai token autonomi di un nome di persona. */
+const CONJUNCTIONS = new Set(['and', 'e', '&', 'und', 'et', 'of', 'for']);
+
+/** Parole aziendali: mai parte di un nome di persona. */
+const COMPANY_WORDS = new Set(
+  (
+    'mergers acquisitions group gruppo holding holdings services service servizi solutions consulting partners associates associati international studio agenzia agency distribuzione giocattoli commerciale srl spa company corporation corp industries industrie industria systems technologies technology trading logistics logistica impianti costruzioni edilizia immobiliare assicurazioni bank banca capital ventures enterprises global'
+  ).split(' '),
+);
 
 const TLDS = new Set(
   (
@@ -264,12 +292,13 @@ interface Seg {
   origin: string;
   index: number;
   height: number;
+  bbox?: BBox;
   used: boolean;
 }
 
 interface PhoneHit {
   raw: string;
-  label: 'mobile' | 'phone' | 'fax' | null;
+  label: 'mobile' | 'phone' | 'fax' | 'telex' | null;
   origin: string;
   index: number;
 }
@@ -278,7 +307,7 @@ const EMAIL_RE = /[A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9])?@(?:[A-Za-z0-
 const URL_RE = /(?:https?:\/\/)?(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.([a-z]{2,12})(?:\/[^\s,;]*)?/gi;
 const PHONE_RE = /(?:\+|00)?\(?\d[\d\s./()-]{4,}\d/g;
 const PHONE_LABEL_RE =
-  /(cell(?:ulare)?|mob(?:ile)?|m|tel(?:efono)?(?:\s*\/\s*fax)?|t|ph(?:one)?|uff(?:icio)?|office|centralino|fax|f)\s*[.:]?\s*(?:\(\+?\d+\)\s*)?$/i;
+  /(telex|tlx|tx|cell(?:ulare)?|mob(?:ile)?|m|tel(?:efono)?(?:\s*\/\s*fax)?|t|ph(?:one)?|uff(?:icio)?|office|centralino|fax|f)\s*[.:]?\s*(?:\(\+?\d+\)\s*)?$/i;
 
 function cleanLine(s: string): string {
   return s
@@ -308,7 +337,7 @@ function collectSegments(front: OcrSideResult | null, back: OcrSideResult | null
   let index = 0;
   for (const side of [front, back]) {
     if (!side) continue;
-    const lines = side.lines.length > 0 ? side.lines : side.text.split(/\r?\n/).map((text) => ({ text, confidence: side.confidence, height: 0 }));
+    const lines = side.lines.length > 0 ? side.lines : side.text.split(/\r?\n/).map((text) => ({ text, confidence: side.confidence, height: 0, bbox: undefined as BBox | undefined }));
     for (const line of lines) {
       const clean = cleanOcrLine(line);
       const origin = cleanLine(clean.text);
@@ -322,7 +351,7 @@ function collectSegments(front: OcrSideResult | null, back: OcrSideResult | null
       if (seen.has(key)) continue; // biglietti bilingue / righe ripetute fronte-retro
       seen.add(key);
       const parts = origin.split(/\s+[|•·]\s+|\s{3,}/).map(cleanLine).filter(hasMeaning);
-      for (const text of parts) segs.push({ text, origin, index, height: line.height, used: false });
+      for (const text of parts) segs.push({ text, origin, index, height: line.height, bbox: line.bbox, used: false });
       index += 1;
     }
   }
@@ -404,12 +433,33 @@ function titleCase(word: string): string {
 
 const NAME_WORD = /^(?:\p{Lu}[\p{L}'’-]*\.?|\p{Lu}\.|d'\p{Lu}[\p{L}]*|(?:de|di|da|del|della|dello|dei|degli|lo|la|van|von|der|den|du|le)|\p{Lu}[\p{L}]*'\p{Lu}[\p{L}]*)$/u;
 
+function wordKey(w: string): string {
+  return normalizeText(w).replace(/[^a-z&'-]/g, '');
+}
+
+/** Congiunzione autonoma o parola aziendale (mai in un nome di persona). */
+function isCompanyOrConjunction(w: string): boolean {
+  const k = wordKey(w);
+  return CONJUNCTIONS.has(k) || COMPANY_WORDS.has(k);
+}
+
+/** Nome di battesimo presente nel dizionario. */
+function isFirstName(w: string): boolean {
+  const k = wordKey(w);
+  return k.replace(/[^a-z]/g, '').length > 1 && FIRST_NAMES.has(k);
+}
+
+function hasFirstName(text: string): boolean {
+  return stripHonorifics(text).split(' ').some(isFirstName);
+}
+
 function isPersonShaped(text: string): boolean {
   if (/\d|@|\//.test(text)) return false;
   if (LEGAL_FORM.test(text) || ROLE_RE.test(text) || NOTE_RE.test(text)) return false;
   if (STREET_IT.test(text)) return false;
   const words = stripHonorifics(text).split(' ').filter(Boolean);
   if (words.length < 2 || words.length > 4) return false;
+  if (words.some(isCompanyOrConjunction)) return false;
   if (!words.every((w) => NAME_WORD.test(w))) return false;
   if (PARTICLES.has(words[0]!.toLowerCase())) return false;
   const lettersOnly = words.filter((w) => w.replace(/[.'’-]/g, '').length > 1);
@@ -509,7 +559,24 @@ export function splitName(text: string, emailLocal: string | null): NameSplit {
       }
     }
   }
-  // 2) convenzione "ROSSI Mario": la parola tutta maiuscola è il cognome
+  // 2) dizionario: il token presente nell'elenco dei nomi è il nome, anche se viene per secondo
+  const form = splitByForm(words);
+  const dict = words.map(isFirstName);
+  const k = dict.indexOf(false);
+  const j = dict.indexOf(true);
+  let byDict: { first: string[]; last: string[] } | null = null;
+  if (k > 0 && dict.slice(k).every((v) => !v)) byDict = { first: words.slice(0, k), last: words.slice(k) };
+  else if (j > 0 && dict.slice(j).every(Boolean)) byDict = { first: words.slice(j), last: words.slice(0, j) };
+  if (byDict) {
+    const same = byDict.first.join(' ') === form.first.join(' ') && byDict.last.join(' ') === form.last.join(' ');
+    return same ? form : { ...byDict, certain: false, emailMatch: false };
+  }
+  return form;
+}
+
+/** Divisione per forma: maiuscole, particelle, posizione. */
+function splitByForm(words: string[]): NameSplit {
+  // convenzione "ROSSI Mario": la parola tutta maiuscola è il cognome
   const isUpper = (w: string) => w.replace(/[^\p{L}]/gu, '').length > 1 && w === w.toUpperCase();
   const upper = words.map(isUpper);
   if (upper.some(Boolean) && !upper.every(Boolean)) {
@@ -537,6 +604,7 @@ function labelKind(label: string): PhoneHit['label'] {
   const l = label.toLowerCase().replace(/[.:\s]/g, '');
   if (/^(cell|cellulare|mob|mobile|m)/.test(l)) return 'mobile';
   if (/^(fax|f)$/.test(l)) return 'fax';
+  if (/^(telex|tlx|tx)$/.test(l)) return 'telex';
   if (/^(tel|telefono|t|ph|phone|uff|ufficio|office|centralino)/.test(l)) return 'phone';
   return null;
 }
@@ -556,11 +624,11 @@ function findPhones(seg: Seg): { hits: PhoneHit[]; rest: string } | null {
   while ((m = PHONE_RE.exec(text))) {
     const raw = m[0].trim();
     const digits = digitsOf(raw);
-    if (digits.length < 6 || digits.length > 16) continue;
+    if (digits.length < 5 || digits.length > 16) continue;
     const before = text.slice(lastEnd, m.index);
     if (NOT_PHONE_LABEL.test(text.slice(0, m.index))) continue;
-    // CAP + città (es. "20121 Milano") non è un telefono
-    if (/^\d{5}$/.test(raw)) continue;
+    // CAP + città (es. "20121 Milano") e ZIP+4 non sono telefoni
+    if (/^\d{5}(?:-\d{4})?$/.test(raw)) continue;
     const lm = before.match(PHONE_LABEL_RE);
     // etichetta di un solo carattere ("M", "T", "F") solo se isolata
     let label: PhoneHit['label'] = null;
@@ -572,10 +640,13 @@ function findPhones(seg: Seg): { hits: PhoneHit[]; rest: string } | null {
         labelStart = m.index - lm[0].length;
       }
     }
+    // meno di 7 cifre: telefono solo con etichetta telefonica esplicita (o telex)
+    const explicit = label !== null && /^(tel|telefono|cell|cellulare|mob|mobile|ph|phone)/i.test(lm![1]!);
+    if (label !== 'telex' && digits.length < 7 && !(explicit && digits.length >= 6)) continue;
     // numeri multipli separati da " - " o " / " nello stesso match
     const pieces = digits.length > 13 && /\s[-/–]\s|\s{2,}/.test(raw) ? raw.split(/\s[-/–]\s|\s{2,}/) : [raw];
     for (const p of pieces) {
-      if (digitsOf(p).length >= 6) hits.push({ raw: p.trim(), label, origin: seg.origin, index: seg.index });
+      if (digitsOf(p).length >= (label === 'telex' ? 5 : 6)) hits.push({ raw: p.trim(), label, origin: seg.origin, index: seg.index });
     }
     removals.push([labelStart, m.index + m[0].length]);
     lastEnd = m.index + m[0].length;
@@ -591,12 +662,45 @@ interface ParsedPhone {
   type: string | undefined;
 }
 
-export function parsePhone(raw: string): ParsedPhone {
+/**
+ * Prima regione IT; poi la regione dedotta dal biglietto; senza paese, un numero a 10 cifre in formato
+ * NANP è trattato come US (incerto). Un numero non valido ma di lunghezza plausibile per la regione dedotta
+ * viene salvato in E.164, incerto.
+ */
+export function parsePhone(raw: string, region: CountryCode | null = null): ParsedPhone {
   let cleaned = raw.replace(/\(0\)/g, '').replace(/[^\d+]/g, '');
   if (cleaned.startsWith('00')) cleaned = '+' + cleaned.slice(2);
   const pn = parsePhoneNumberFromString(cleaned, 'IT');
   if (pn && pn.isValid()) return { value: pn.number, valid: true, type: pn.getType() };
+  let r: CountryCode | null = region && region !== 'IT' ? region : null;
+  let guessed = false;
+  if (!r && !region && !cleaned.startsWith('+') && /^[2-9]\d{2}[2-9]\d{6}$/.test(cleaned)) {
+    r = 'US';
+    guessed = true;
+  }
+  if (r) {
+    const p2 = parsePhoneNumberFromString(cleaned, r);
+    if (p2 && p2.isValid()) return { value: p2.number, valid: !guessed, type: p2.getType() };
+    if (p2 && p2.isPossible()) return { value: p2.number, valid: false, type: undefined };
+  }
   return { value: raw.trim(), valid: false, type: undefined };
+}
+
+/** Regione del biglietto dall'indirizzo: sigla di stato USA ("N.Y.", ", NY 10001"), "USA" o nome di paese. */
+function detectRegion(texts: string[]): CountryCode | null {
+  for (const t of texts) {
+    for (const m of t.matchAll(/(?<![\p{L}.])((?:\p{Lu}\.){2})(?=[\s,]|$)/gu)) {
+      if (US_STATES.has(m[1]!.replace(/\./g, ''))) return 'US';
+    }
+    const us = /,\s*([A-Z]{2})\s+\d{5}(?:-\d{4})?(?!\d)/.exec(t);
+    if (us && US_STATES.has(us[1]!)) return 'US';
+    const c = findCountry(t);
+    if (c) {
+      const r = COUNTRY_REGION[normalizeText(c.country)];
+      if (r) return r;
+    }
+  }
+  return null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -610,6 +714,63 @@ interface AddressParts {
   province?: string;
   country?: string;
   uncertain: boolean;
+  /** Incertezza per singolo campo (prevale su uncertain). */
+  fieldUncertain?: Partial<Record<'street' | 'postalCode', boolean>>;
+  /** Indirizzo in stile USA (lo ZIP può stare sulla riga successiva). */
+  us?: boolean;
+}
+
+const US_SUFFIXES = ['street', 'st', 'avenue', 'ave', 'place', 'pl', 'road', 'rd', 'boulevard', 'blvd', 'lane', 'ln', 'drive', 'dr', 'way', 'square', 'sq', 'plaza', 'court', 'ct'];
+const US_SUFFIX_FULL = ['street', 'avenue', 'place', 'road', 'boulevard', 'lane', 'drive', 'square', 'plaza', 'court'];
+const US_CITY_STATE = /^(\p{L}[\p{L} .'-]*?),?\s+((?:\p{Lu}\.\s?){2}|\p{Lu}{2})(?:,?\s+(\d{5,6}(?:-\d{4})?))?$/u;
+
+/**
+ * Indirizzo USA/UK: "<numero> <via> <suffisso>[, ]<Città>, <STATO> <ZIP>", solo via, oppure "Città, STATO [ZIP]".
+ * Suffisso a distanza di Levenshtein 1 accettato (via incerta); ZIP di 6 cifre tenuto com'è, incerto.
+ */
+export function parseUsAddress(text: string): AddressParts | null {
+  const toks = text.split(/\s+/).filter(Boolean);
+  let street: string | undefined;
+  let fuzzy = false;
+  let rest = text;
+  if (/^\d+[A-Za-z]?$/.test(toks[0] ?? '')) {
+    const norm = (w: string) => w.toLowerCase().replace(/[.,]+$/, '');
+    let idx = -1;
+    for (let i = 2; i < Math.min(toks.length, 8) && idx < 0; i++) if (US_SUFFIXES.includes(norm(toks[i]!))) idx = i;
+    let canonical = '';
+    if (idx < 0) {
+      for (let i = 2; i < Math.min(toks.length, 8) && idx < 0; i++) {
+        const w = norm(toks[i]!);
+        const s = w.length >= 4 ? US_SUFFIX_FULL.find((x) => levenshtein(w, x) === 1) : undefined;
+        if (s) {
+          idx = i;
+          canonical = s.charAt(0).toUpperCase() + s.slice(1);
+        }
+      }
+      fuzzy = idx >= 0;
+    }
+    if (idx < 0) return null;
+    const words = toks.slice(0, idx + 1);
+    if (canonical) words[idx] = canonical;
+    street = words.join(' ').replace(/,$/, '');
+    rest = toks.slice(idx + 1).join(' ').replace(/^,\s*/, '');
+    if (!rest) return fuzzy ? { street, uncertain: true, us: true } : null;
+  } else if (!text.includes(',')) return null;
+  const m = US_CITY_STATE.exec(rest.replace(/,\s*$/, ''));
+  if (!m) return null;
+  const state = m[2]!.replace(/[.\s]/g, '');
+  if (!US_STATES.has(state)) return null;
+  const zip = m[3];
+  const city = titleCaseCity(m[1]!.trim());
+  return {
+    street,
+    city,
+    province: state,
+    postalCode: zip,
+    uncertain: !street,
+    fieldUncertain: { street: fuzzy, postalCode: zip ? /^\d{6}$/.test(zip) : undefined },
+    us: true,
+  };
 }
 
 function findCountry(text: string): { country: string; rest: string } | null {
@@ -671,6 +832,8 @@ function parseAddressSeg(text: string): AddressParts | null {
     parts.country = c.country;
     t = c.rest;
   }
+  const usAddr = parseUsAddress(t);
+  if (usAddr) return { ...usAddr, country: parts.country };
   const capMatch = t.match(/(?:^|[\s,–-])((?:I|IT)\s?-\s?)?\d{5}\b/);
   if (capMatch && capMatch.index !== undefined) {
     const start = capMatch.index + (capMatch[0].match(/^[\s,–-]/) ? 1 : 0);
@@ -840,6 +1003,7 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
   }
 
   /* --- telefoni --- */
+  const cardRegion = detectRegion(segs.map((s) => s.text));
   const hits: PhoneHit[] = [];
   for (const seg of [...segs]) {
     if (seg.used) continue;
@@ -853,7 +1017,7 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
   }
   const phoneNotes: string[] = [];
   const assign = (hit: PhoneHit, target: 'phone' | 'mobile', forceUncertain: boolean) => {
-    const p = parsePhone(hit.raw);
+    const p = parsePhone(hit.raw, cardRegion);
     if (!out[target].value) {
       set(target, p.value, hit.origin, forceUncertain || !p.valid);
       return true;
@@ -862,15 +1026,16 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     return false;
   };
   for (const h of hits) {
-    if (h.label === 'fax') phoneNotes.push(`Fax: ${parsePhone(h.raw).value}`);
+    if (h.label === 'fax') phoneNotes.push(`Fax: ${parsePhone(h.raw, cardRegion).value}`);
+    else if (h.label === 'telex') phoneNotes.push(`Telex: ${h.raw}`);
     else if (h.label === 'mobile') assign(h, 'mobile', false);
     else if (h.label === 'phone') assign(h, 'phone', false);
   }
   for (const h of hits) {
     if (h.label !== null) continue;
-    const p = parsePhone(h.raw);
+    const p = parsePhone(h.raw, cardRegion);
     if (p.valid && p.type === 'MOBILE') assign(h, 'mobile', false);
-    else if (p.valid && p.type === 'FIXED_LINE') assign(h, 'phone', false);
+    else if (p.valid && (p.type === 'FIXED_LINE' || p.type === 'FIXED_LINE_OR_MOBILE')) assign(h, 'phone', false);
     else assign(h, 'phone', true);
   }
 
@@ -897,11 +1062,19 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     }
     seg.used = true;
     addressLines += 1;
-    if (a.street) set('street', a.street, seg.origin, a.uncertain);
-    if (a.postalCode) set('postalCode', a.postalCode, seg.origin, a.uncertain);
+    if (a.street) set('street', a.street, seg.origin, a.fieldUncertain?.street ?? a.uncertain);
+    if (a.postalCode) set('postalCode', a.postalCode, seg.origin, a.fieldUncertain?.postalCode ?? a.uncertain);
     if (a.city) set('city', a.city, seg.origin, a.uncertain);
     if (a.province) set('province', a.province, seg.origin, a.uncertain);
     if (a.country) set('country', a.country, seg.origin);
+    if (a.us && a.province && !out.postalCode.value) {
+      // ZIP sulla riga successiva
+      const zipSeg = segs.find((x) => !x.used && x.index === seg.index + 1 && /^\d{5}(?:-\d{4})?$|^\d{6}$/.test(x.text));
+      if (zipSeg) {
+        zipSeg.used = true;
+        set('postalCode', zipSeg.text, zipSeg.origin, /^\d{6}$/.test(zipSeg.text));
+      }
+    }
     if (out.street.value && out.postalCode.value) addressDone = true;
     if (addressLines >= 3) addressDone = true;
   }
@@ -947,10 +1120,25 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
   // persona
   const tokens = emailLocal ? emailTokens(emailLocal) : [];
   const personCands = free().filter((s) => isPersonShaped(s.text));
+  const roleSegs = free().filter((s) => ROLE_RE.test(s.text) && !/@|\d{4,}/.test(s.text) && s.text.split(' ').length <= 8);
+  const hOverlap = (a: Seg, b: Seg) => {
+    if (!a.bbox || !b.bbox) return true;
+    const ov = Math.min(a.bbox.x1, b.bbox.x1) - Math.max(a.bbox.x0, b.bbox.x0);
+    return ov >= 0.5 * Math.min(a.bbox.x1 - a.bbox.x0, b.bbox.x1 - b.bbox.x0);
+  };
+  const nearRole = (c: Seg) => roleSegs.some((r) => r !== c && Math.abs(r.index - c.index) === 1 && hOverlap(r, c));
+  const maxHeight = Math.max(0, ...personCands.map((c) => c.height));
+  const tallest = maxHeight > 0 && personCands.filter((c) => c.height === maxHeight).length === 1;
   let person: Seg | null = null;
-  let personScore = -1;
+  let personScore = -Infinity;
   for (const c of personCands) {
-    const sc = emailScore(c.text, tokens) * 10 + (matchesDomain(c.text) ? -3 : 0) + (c.index <= 2 ? 1 : 0);
+    // email > dizionario dei nomi > vicinanza al ruolo > altezza del testo
+    const sc =
+      emailScore(c.text, tokens) * 10 +
+      (hasFirstName(c.text) ? 5 : 0) +
+      (nearRole(c) ? 2 : 0) +
+      (tallest && c.height === maxHeight ? 1 : 0) +
+      (matchesDomain(c.text) ? -3 : 0);
     if (sc > personScore) {
       person = c;
       personScore = sc;
@@ -990,7 +1178,45 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
       break;
     }
   }
+  let ampCompany = false;
   if (!company && !companyFromDomain) {
+    // "Rossi & Bianchi", "Smith and Jones"; riga che termina con "&"/"and" unita al segmento successivo
+    const CAP = "\\p{Lu}[\\p{L}'’.-]*";
+    const ampMid = new RegExp(`^${CAP}(?:\\s+${CAP})*\\s+(?:&|[aA][nN][dD]|[eE])\\s+${CAP}(?:\\s+${CAP})*$`, 'u');
+    const ampEnd = new RegExp(`^${CAP}(?:\\s+${CAP})*\\s*(?:&|[aA][nN][dD])$`, 'u');
+    const cand = freeCompany().find((s) => !/\d/.test(s.text) && !ROLE_RE.test(s.text) && (ampMid.test(s.text) || ampEnd.test(s.text)));
+    if (cand) {
+      cand.used = true;
+      ampCompany = true;
+      let text = cand.text;
+      let uncertain = false;
+      let lastIndex = cand.index;
+      if (ampEnd.test(text)) {
+        const sameLine = (s: Seg) =>
+          Boolean(s.bbox && cand.bbox && s.bbox.x0 >= cand.bbox.x1 - 2 && Math.min(s.bbox.y1, cand.bbox.y1) - Math.max(s.bbox.y0, cand.bbox.y0) > 0);
+        const next = freeCompany().find(
+          (s) =>
+            !/\d|@/.test(s.text) &&
+            !ROLE_RE.test(s.text) &&
+            !s.text.split(' ').some((w) => CONJUNCTIONS.has(wordKey(w))) &&
+            (sameLine(s) || (s.index === cand.index + 1 && s.text.split(' ').length <= 3 && s.text.split(' ').every((w) => /^\p{Lu}/u.test(w)))),
+        );
+        if (next) {
+          next.used = true;
+          text = `${text} ${next.text}`;
+          lastIndex = Math.max(lastIndex, next.index);
+        } else uncertain = true; // parte mancante: non inventarla
+      }
+      set('company', text, cand.origin, uncertain);
+      // riga descrittiva subito sotto (es. "Mergers and Acquisitions"): nelle Note, in Title Case
+      const desc = freeCompany().find((s) => s.index === lastIndex + 1 && !/\d|@/.test(s.text) && s.text.split(' ').some((w) => COMPANY_WORDS.has(wordKey(w))) && !hasFirstName(s.text));
+      if (desc) {
+        desc.used = true;
+        notes.push(phraseCase(desc.text));
+      }
+    }
+  }
+  if (!company && !companyFromDomain && !ampCompany) {
     // segnale debole: testo nettamente più alto della mediana
     const cands = freeCompany().filter((s) => s.height > 0 && !/\d|@/.test(s.text) && !ROLE_RE.test(s.text) && s.text.length >= 3);
     const heights = segs.filter((s) => s.height > 0).map((s) => s.height).sort((a, b) => a - b);
@@ -1037,7 +1263,58 @@ export function extractContact(front: OcrSideResult | null, back: OcrSideResult 
     notes.push(s.text);
     s.used = true;
   }
+  for (const key of ['firstName', 'lastName', 'title', 'street', 'city'] as const) {
+    if (out[key].value) out[key].value = normalizeCaps(out[key].value, key);
+  }
   const allNotes = [...phoneNotes, ...notes];
   if (allNotes.length > 0) set('notes', allNotes.join('\n'), null, notesUncertain);
   return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Maiuscoletto                                                        */
+/* ------------------------------------------------------------------ */
+
+const TITLE_ACRONYMS = new Set(['CEO', 'CTO', 'CFO', 'COO', 'CMO', 'CIO', 'CSO', 'CPO', 'VP', 'SVP', 'EVP', 'HR', 'IT', 'ICT', 'PR', 'QA', 'RD', 'UX', 'UI', 'GM', 'MD']);
+const ROMAN = /^M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$/;
+const NAME_PREFIX_CAPS = /^(?:Mc|Mac|O['’]|D['’]|De|Di|Da|Del|Della|La|Le|Lo|Van|Von|Fitz)\p{Lu}\p{Ll}+$/u;
+
+function capitalizeWord(w: string): string {
+  return w.toLowerCase().replace(/(^|['’\-])(\p{L})/gu, (_m, p: string, c: string) => p + c.toUpperCase());
+}
+
+/**
+ * Parole tutte maiuscole o con maiuscole anomale ("ExcHANGE", "PrAce") in Title Case.
+ * Eccezioni: sigle puntate, numeri romani nella via, sigle di stato/provincia, acronimi nel ruolo.
+ */
+export function normalizeCaps(text: string, key: 'firstName' | 'lastName' | 'title' | 'street' | 'city'): string {
+  const hasLower = /\p{Ll}/u.test(text);
+  return text
+    .split(' ')
+    .map((w) => {
+      const letters = w.replace(/[^\p{L}]/gu, '');
+      if (letters.length < 2 || /[\d@/]/.test(w) || /^(?:\p{Lu}\.)+$/u.test(w)) return w;
+      if (w === w.toUpperCase()) {
+        if (key === 'title' && (TITLE_ACRONYMS.has(letters) || (hasLower && letters.length <= 4))) return w;
+        if (key === 'street' && ROMAN.test(letters)) return w;
+        if ((key === 'street' || key === 'city') && letters.length === 2 && (US_STATES.has(letters) || PROVINCES.has(letters))) return w;
+        return capitalizeWord(w);
+      }
+      if (/\p{Ll}\p{Lu}/u.test(w) && !NAME_PREFIX_CAPS.test(w)) return capitalizeWord(w);
+      return w;
+    })
+    .join(' ');
+}
+
+const SMALL_WORDS = new Set(['and', 'e', 'ed', 'of', 'for', 'the', 'di', 'del', 'della', 'dei', 'da', 'und', 'et', 'de']);
+
+/** Frase in Title Case con congiunzioni e preposizioni minuscole ("MERGERS AND ACQUISITIONS" → "Mergers and Acquisitions"). */
+export function phraseCase(text: string): string {
+  return text
+    .split(' ')
+    .map((w, i) => {
+      if (i > 0 && SMALL_WORDS.has(w.toLowerCase())) return w.toLowerCase();
+      return w === w.toUpperCase() || /\p{Ll}\p{Lu}/u.test(w) ? capitalizeWord(w) : w;
+    })
+    .join(' ');
 }
