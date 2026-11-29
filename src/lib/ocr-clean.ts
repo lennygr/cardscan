@@ -22,6 +22,8 @@ export function joinSpacedDigits(s: string): string {
   return s.replace(/(?<![\p{L}\p{N}])\d(?:[ \u00a0]\d){4,}(?![\p{L}\p{N}])/gu, (m) => m.replace(/[ \u00a0]/g, ''));
 }
 
+const EDGE_CONNECTOR = /^(?:&|and|e|und|et|\+|-|\/)$/i;
+
 function dropEdgeWords(line: OcrLine): { text: string; confidence: number } {
   const words = line.words ?? [];
   if (words.length === 0) return { text: line.text, confidence: line.confidence };
@@ -30,10 +32,19 @@ function dropEdgeWords(line: OcrLine): { text: string; confidence: number } {
     if (WELL_FORMED.test(w.text)) return false;
     return w.confidence < EDGE_WORD_MIN_CONF || (n >= 1 && n <= 2 && w.text.length <= 2 && w.confidence < EDGE_SHORT_WORD_MIN_CONF);
   };
+  // parola da tenere anche se poco affidabile: eliminandola resterebbe un collegamento all'estremità
+  // ("Pierce & PIERCE"), oppure ripete un'altra parola tenuta nella stessa riga
+  const keep = (i: number, next: number) => {
+    const w = words[i]!;
+    const n = words[next];
+    if (n && EDGE_CONNECTOR.test(n.text)) return true;
+    const lw = w.text.toLowerCase();
+    return /^\p{L}{3,}$/u.test(w.text) && words.some((o, j) => j !== i && !bad(o) && o.text.toLowerCase() === lw);
+  };
   let a = 0;
   let b = words.length;
-  while (a < b && bad(words[a]!)) a++;
-  while (b > a && bad(words[b - 1]!)) b--;
+  while (a < b && bad(words[a]!) && !keep(a, a + 1)) a++;
+  while (b > a && bad(words[b - 1]!) && !keep(b - 1, b - 2)) b--;
   if (a === b) return { text: '', confidence: 0 };
   let text = line.text.trim();
   for (const w of words.slice(0, a)) {
