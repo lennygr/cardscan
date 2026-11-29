@@ -61,6 +61,20 @@ describe('regressione: biglietto americano in maiuscoletto (anonimizzato)', () =
     });
   }
 
+  it('pulizia OCR con parole e confidenze reali: "HALE" in maiuscoletto (conf. 30) non eliminato', () => {
+    const conf: Record<string, number> = { '212': 90, '5556342': 88, Hale: 85, '&': 80, HALE: 30 };
+    let x = 20;
+    const words = Object.entries(conf).map(([text, confidence]) => {
+      const x0 = text === 'Hale' ? 600 : x;
+      x = x0 + text.length * 14 + 10;
+      return { text, confidence, bbox: { x0, y0: 20, x1: x0 + text.length * 14, y1: 36 } };
+    });
+    const first: OcrLine = { text: '212 5556342          Hale & HALE', confidence: 78, height: 16, bbox: { x0: 20, y0: 20, x1: 820, y1: 36 }, words };
+    const r = extractContact(sideOf([first, ...US_CARD_TAIL]), null);
+    expect(r.phone.value).toBe('+12125556342');
+    expect(r.company).toMatchObject({ value: 'Hale & Hale', uncertain: false });
+  });
+
   it('deduplicazione: riga lunga ripetuta o ripetuta sul retro scartata', () => {
     const front = sideOf([{ text: 'Robert HALLORAN', confidence: 85, height: 20 }, { text: 'Robert HALLORAN', confidence: 85, height: 20 }]);
     const back = sideOf([{ text: 'Vice PRESIDENT', confidence: 85, height: 20 }, { text: 'Robert Halloran', confidence: 85, height: 20 }]);
