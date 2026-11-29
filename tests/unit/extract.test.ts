@@ -258,9 +258,9 @@ emily@brightlane.com
     expect(r.postalCode.value).toBe('94105');
     expect(r.country.value).toBe('USA');
     expect(r.street.value).toBe('500 Market Street');
-    // numero USA senza prefisso, interpretato con regione IT: non valido → com'è scritto, incerto
-    expect(r.phone.value).toBe('(415) 555-0132');
-    expect(r.phone.uncertain).toBe(true);
+    // numero USA senza prefisso: non valido per IT, valido con la regione US dedotta dal paese
+    expect(r.phone.value).toBe('+14155550132');
+    expect(r.phone.uncertain).toBe(false);
     expect(r.firstName.value).toBe('Emily');
   });
 
