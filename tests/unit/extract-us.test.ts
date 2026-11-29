@@ -15,20 +15,36 @@ function lines(rows: Array<{ text: string; height: number }>, withBoxes: boolean
   return { text: out.map((l) => l.text).join('\n'), confidence: 85, lines: out };
 }
 
-// Biglietto americano in maiuscoletto: testo grezzo della sezione "Testo letto" (iPhone), anonimizzato
+// Biglietto americano in maiuscoletto: testo reale della sezione "Testo letto" (iPhone, dopo PR #4), anonimizzato
 // (Patrick → Robert, BATEMAN → HALLORAN, Pierce → Hale); maiuscole, artefatti OCR, spazi e numeri invariati.
-const US_CARD = [
-  { text: '212 5556342                                                     Hale & HALE', height: 16 },
-  { text: 'MERGERS AND ACQUISITIONS', height: 14 },
-  { text: 'Robert HALLORAN', height: 22 },
-  { text: 'Vice PRESIDENT', height: 14 },
-  { text: '358 ExcHANGE PrAce, New York, N.Y. 100099 Fax 212 555 6390 TELEX 10 4534', height: 12 },
+const US_CARD_TAIL = [
+  { text: 'MERGERS AND ACQUISITIONS', confidence: 85, height: 14, bbox: { x0: 520, y0: 50, x1: 820, y1: 64 } },
+  { text: 'Robert HALLORAN', confidence: 85, height: 22, bbox: { x0: 330, y0: 200, x1: 560, y1: 222 } },
+  { text: 'Vice PRESIDENT', confidence: 85, height: 14, bbox: { x0: 360, y0: 232, x1: 530, y1: 246 } },
+  { text: '358 ExcHANGE PrAce, New York, N.Y. 100099 Fax 212 555 6390 TELEX 10 4534', confidence: 85, height: 12, bbox: { x0: 20, y0: 420, x1: 880, y1: 432 } },
 ];
+const US_ONE_LINE: OcrLine[] = [
+  { text: '212 5556342          Hale & HALE', confidence: 85, height: 16, bbox: { x0: 20, y0: 20, x1: 820, y1: 36 } },
+  ...US_CARD_TAIL,
+];
+// Stessa riga visiva spezzata da Tesseract in tre righe: "HALE" ha la stessa chiave di "Hale &".
+const US_SPLIT: OcrLine[] = [
+  { text: '212 5556342', confidence: 85, height: 16, bbox: { x0: 20, y0: 20, x1: 160, y1: 36 } },
+  { text: 'Hale &', confidence: 85, height: 16, bbox: { x0: 600, y0: 20, x1: 690, y1: 36 } },
+  { text: 'HALE', confidence: 85, height: 16, bbox: { x0: 700, y0: 21, x1: 820, y1: 37 } },
+  ...US_CARD_TAIL,
+];
+const US_CARD = US_ONE_LINE.map((l) => ({ text: l.text, height: l.height }));
+const sideOf = (ls: OcrLine[]): OcrSideResult => ({ text: ls.map((l) => l.text).join('\n'), confidence: 85, lines: ls });
 
 describe('regressione: biglietto americano in maiuscoletto (anonimizzato)', () => {
-  for (const withBoxes of [false, true]) {
-    it(`campi e Note attesi (${withBoxes ? 'con bbox' : 'senza bbox'})`, () => {
-      const r = extractContact(lines(US_CARD, withBoxes), null);
+  for (const [name, input] of [
+    ['tutto su una riga', US_ONE_LINE],
+    ['"Hale &" e "HALE" righe separate sulla stessa riga visiva', US_SPLIT],
+    ['righe separate senza bbox', US_SPLIT.map(({ bbox: _b, ...l }) => l)],
+  ] as const) {
+    it(`campi e Note attesi (${name})`, () => {
+      const r = extractContact(sideOf(input as OcrLine[]), null);
       expect(r.firstName).toMatchObject({ value: 'Robert', uncertain: false });
       expect(r.lastName).toMatchObject({ value: 'Halloran', uncertain: false });
       expect(r.title.value).toBe('Vice President');
@@ -44,6 +60,14 @@ describe('regressione: biglietto americano in maiuscoletto (anonimizzato)', () =
       expect(notes.sort()).toEqual(['Fax: +12125556390', 'Mergers and Acquisitions', 'Telex: 10 4534']);
     });
   }
+
+  it('deduplicazione: riga lunga ripetuta o ripetuta sul retro scartata', () => {
+    const front = sideOf([{ text: 'Robert HALLORAN', confidence: 85, height: 20 }, { text: 'Robert HALLORAN', confidence: 85, height: 20 }]);
+    const back = sideOf([{ text: 'Vice PRESIDENT', confidence: 85, height: 20 }, { text: 'Robert Halloran', confidence: 85, height: 20 }]);
+    const r = extractContact(front, back);
+    expect(r.firstName.value).toBe('Robert');
+    expect(r.notes.value).toBe('');
+  });
 
   it('OCR troncato a "Hale &": azienda incerta, parte mancante non inventata', () => {
     const rows = [{ text: '212 5556342', height: 16 }, { text: 'Hale &', height: 22 }, ...US_CARD.slice(1)];
